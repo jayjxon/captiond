@@ -428,6 +428,7 @@ fn test_config(upstream: &str) -> Config {
         segment_secs: 1,
         hls_window: 10,
         vtt_max_cues: 512,
+        max_channels: 10_000,
         linger_secs: 2,
         upstream_max_failures: 1,
         request_timeout_secs: 5,
@@ -616,6 +617,22 @@ async fn playlist_uses_the_forwarded_base_url() {
         direct.contains(&format!("{}/hls/1/master.m3u8", harness.app)),
         "{direct}"
     );
+}
+
+#[tokio::test]
+async fn playlist_honours_the_channel_cap() {
+    let harness = harness_with(Mock::default(), |config| config.max_channels = 1).await;
+    let body = harness
+        .client
+        .get(format!("{}/playlist.m3u", harness.app))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(body.matches("#EXTINF").count(), 1, "{body}");
+    assert!(body.contains("/hls/1/master.m3u8"), "{body}");
 }
 
 #[tokio::test]

@@ -60,6 +60,7 @@ required; everything else has a default.
 | `CAPTIOND_LIVE_PATH_TEMPLATE` | `/live/{user}/{pass}/{channel_id}.ts` | Upstream live path. Placeholders: `{user}`, `{pass}`/`{password}`, `{channel_id}`/`{id}` |
 | `CAPTIOND_HLS_PATH_TEMPLATE` | live template with `.ts` swapped for `.m3u8` | Upstream HLS playlist path, same placeholders |
 | `CAPTIOND_CHANNEL_REFRESH_SECS` | `300` | Channel list cache TTL; a miss re-resolves sooner |
+| `CAPTIOND_MAX_CHANNELS` | `10000` | Cap on the channel list; a larger upstream lineup is truncated with a warning |
 | `CAPTION_608_CHANNEL` | `cc1` | CEA-608 channel to render: `cc1`..`cc4` |
 | `CAPTION_708_SERVICE` | `1` | CEA-708 service to render: `1`..`63` |
 | `CAPTIOND_SEGMENT_SECS` | `4` | HLS subtitle segment length |

@@ -24,6 +24,9 @@ pub const DEFAULT_SEGMENT_SECS: u64 = 4;
 pub const DEFAULT_HLS_WINDOW: usize = 10;
 /// Default number of cues kept per session for late-joining `/vtt` clients.
 pub const DEFAULT_VTT_MAX_CUES: usize = 512;
+/// Default cap on the channel list. Large enough for a full IPTV lineup
+/// (Dispatcharr currently serves ~6.3k), while still bounding memory.
+pub const DEFAULT_MAX_CHANNELS: usize = 10_000;
 /// How long a session stays connected after its last subscriber leaves.
 pub const DEFAULT_LINGER_SECS: u64 = 15;
 /// Consecutive upstream failures before a session gives up.
@@ -34,6 +37,7 @@ pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 15;
 const MAX_SEGMENT_SECS: u64 = 60;
 const MAX_HLS_WINDOW: usize = 100;
 const MAX_VTT_CUES: usize = 100_000;
+const MAX_CHANNELS: u64 = 100_000;
 const MAX_FAILURES: u32 = 100;
 
 /// Which upstream transport the caption session pulls.
@@ -87,6 +91,8 @@ pub struct Config {
     pub segment_secs: u64,
     pub hls_window: usize,
     pub vtt_max_cues: usize,
+    /// Channel-list cap; a larger upstream lineup is truncated with a warning.
+    pub max_channels: usize,
     pub linger_secs: u64,
     pub upstream_max_failures: u32,
     pub request_timeout_secs: u64,
@@ -110,6 +116,7 @@ impl std::fmt::Debug for Config {
             .field("segment_secs", &self.segment_secs)
             .field("hls_window", &self.hls_window)
             .field("vtt_max_cues", &self.vtt_max_cues)
+            .field("max_channels", &self.max_channels)
             .field("linger_secs", &self.linger_secs)
             .field("upstream_max_failures", &self.upstream_max_failures)
             .field("request_timeout_secs", &self.request_timeout_secs)
@@ -286,6 +293,19 @@ impl Config {
             });
         }
 
+        let max_channels = parse_num(
+            "CAPTIOND_MAX_CHANNELS",
+            get("CAPTIOND_MAX_CHANNELS"),
+            DEFAULT_MAX_CHANNELS as u64,
+        )?;
+        if !(1..=MAX_CHANNELS).contains(&max_channels) {
+            return Err(ConfigError::Invalid {
+                name: "CAPTIOND_MAX_CHANNELS",
+                value: max_channels.to_string(),
+                reason: format!("expected 1..={MAX_CHANNELS}"),
+            });
+        }
+
         let linger_secs = parse_num(
             "CAPTIOND_LINGER_SECS",
             get("CAPTIOND_LINGER_SECS"),
@@ -325,6 +345,7 @@ impl Config {
             segment_secs,
             hls_window: hls_window as usize,
             vtt_max_cues: vtt_max_cues as usize,
+            max_channels: max_channels as usize,
             linger_secs,
             upstream_max_failures: upstream_max_failures as u32,
             request_timeout_secs,
@@ -434,6 +455,7 @@ mod tests {
         assert_eq!(config.segment_secs, 4);
         assert_eq!(config.hls_window, 10);
         assert_eq!(config.vtt_max_cues, 512);
+        assert_eq!(config.max_channels, DEFAULT_MAX_CHANNELS);
         assert_eq!(config.linger_secs, 15);
     }
 
@@ -482,6 +504,7 @@ mod tests {
             ("CAPTIOND_SEGMENT_SECS", "2"),
             ("CAPTIOND_HLS_WINDOW", "5"),
             ("CAPTIOND_VTT_MAX_CUES", "10"),
+            ("CAPTIOND_MAX_CHANNELS", "20"),
             ("CAPTIOND_LINGER_SECS", "0"),
         ])
         .unwrap();
@@ -494,6 +517,7 @@ mod tests {
         assert_eq!(config.segment_secs, 2);
         assert_eq!(config.hls_window, 5);
         assert_eq!(config.vtt_max_cues, 10);
+        assert_eq!(config.max_channels, 20);
         assert_eq!(config.linger_secs, 0);
     }
 
@@ -508,6 +532,8 @@ mod tests {
             vec![("CAPTIOND_SEGMENT_SECS", "0")],
             vec![("CAPTIOND_HLS_WINDOW", "0")],
             vec![("CAPTIOND_CHANNEL_REFRESH_SECS", "x")],
+            vec![("CAPTIOND_MAX_CHANNELS", "0")],
+            vec![("CAPTIOND_MAX_CHANNELS", "100001")],
         ] {
             let mut all = creds();
             all.extend(pairs);

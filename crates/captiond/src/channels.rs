@@ -23,8 +23,6 @@ use crate::{
     upstream::{UpstreamClient, UpstreamError},
 };
 
-/// Hard cap on the channel list, so a hostile upstream cannot exhaust memory.
-const MAX_CHANNELS: usize = 5000;
 /// Don't hammer the upstream when clients ask for unknown channels.
 const MIN_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -120,6 +118,18 @@ pub struct ChannelInfo {
     pub name: String,
     pub num: Option<i64>,
     pub slug: String,
+}
+
+/// Truncates to `cap`, returning `(returned, kept)` when entries were dropped.
+/// The cap bounds memory against a hostile or runaway upstream; the warning it
+/// feeds tells an operator that their lineup no longer fits.
+fn cap_channels(channels: &mut Vec<Channel>, cap: usize) -> Option<(usize, usize)> {
+    let returned = channels.len();
+    if returned <= cap {
+        return None;
+    }
+    channels.truncate(cap);
+    Some((returned, cap))
 }
 
 /// The cached list plus the indexes used to resolve it.
@@ -253,8 +263,13 @@ impl ChannelRegistry {
             return Ok(());
         }
         let mut channels = self.upstream.fetch_live_streams().await?;
-        if channels.len() > MAX_CHANNELS {
-            channels.truncate(MAX_CHANNELS);
+        if let Some((returned, kept)) = cap_channels(&mut channels, self.config.max_channels) {
+            tracing::warn!(
+                returned,
+                kept,
+                cap = self.config.max_channels,
+                "upstream channel list exceeds CAPTIOND_MAX_CHANNELS; truncating"
+            );
         }
         // Category names only feed `group-title`: a provider without the
         // endpoint still gets a playlist, without it.
@@ -348,6 +363,16 @@ mod tests {
         assert_eq!(channels[1].num, Some(2));
         assert_eq!(channels[1].epg_channel_id.as_deref(), Some("42"));
         assert_eq!(channels[2].epg_channel_id, None);
+    }
+
+    #[test]
+    fn the_channel_cap_truncates_and_reports() {
+        let mut channels: Vec<Channel> = (1..=5).map(|id| channel(id, "Ch")).collect();
+        assert_eq!(cap_channels(&mut channels, 10), None);
+        assert_eq!(channels.len(), 5);
+        assert_eq!(cap_channels(&mut channels, 3), Some((5, 3)));
+        assert_eq!(channels.len(), 3);
+        assert_eq!(channels[2].id, 3);
     }
 
     #[test]
