@@ -119,7 +119,10 @@ pub struct Cea608Stats {
 pub struct Cea608Decoder {
     channels: [ChannelState; 4],
     last_control: [Option<(u8, u8)>; 2],
-    last_channel: [usize; 2],
+    /// Caption channel the last control code on each field addressed. Field 1
+    /// starts on CC1 by convention; field 2 has none until a CC3/CC4 control
+    /// code appears, so XDS bytes are never written as caption text.
+    last_channel: [Option<usize>; 2],
     /// XDS sub-packet open on each field (it only exists on field 2).
     xds_active: [bool; 2],
     stats: Cea608Stats,
@@ -136,7 +139,7 @@ impl Cea608Decoder {
         Self {
             channels: std::array::from_fn(|_| ChannelState::default()),
             last_control: [None; 2],
-            last_channel: [0; 2],
+            last_channel: [Some(0), None],
             xds_active: [false; 2],
             stats: Cea608Stats::default(),
         }
@@ -197,7 +200,9 @@ impl Cea608Decoder {
         }
         self.last_control[field_idx] = None;
         self.xds_active[field_idx] = false;
-        let channel = self.last_channel[field_idx];
+        let Some(channel) = self.last_channel[field_idx] else {
+            return;
+        };
         if v1 >= 0x20 {
             self.put_char(channel, standard_char(v1));
         }
@@ -233,7 +238,7 @@ impl Cea608Decoder {
     pub fn reset(&mut self) {
         self.channels = std::array::from_fn(|_| ChannelState::default());
         self.last_control = [None; 2];
-        self.last_channel = [0; 2];
+        self.last_channel = [Some(0), None];
         self.xds_active = [false; 2];
     }
 
@@ -254,7 +259,7 @@ impl Cea608Decoder {
             b1
         };
         let channel = Channel::from_field_channel(field2, c2);
-        self.last_channel[usize::from(field2)] = channel.index();
+        self.last_channel[usize::from(field2)] = Some(channel.index());
 
         if base1 == 0x14 && (0x20..=0x2F).contains(&b2) {
             self.misc_control(channel, b2);
@@ -347,6 +352,7 @@ impl Cea608Decoder {
                 }
                 state.cursor_col = 0;
                 state.dirty = true;
+                Self::clear_outside_rollup_window(state);
             }
             0x28 => {
                 // FON: flash on, no text effect.
@@ -402,12 +408,35 @@ impl Cea608Decoder {
             }
             state.displayed[base] = [' '; COLS];
             state.cursor_col = 0;
+            // Rows above the window scrolled out for good: dropping them keeps
+            // a moved base row from leaving stale lines in every later cue.
+            for row in state.displayed.iter_mut().take(top) {
+                *row = [' '; COLS];
+            }
             state.dirty = true;
-        } else {
+        } else if matches!(state.mode, Mode::Text) {
+            // Text mode has its own screen, which this decoder does not
+            // render; only the cursor would move.
             if state.cursor_row + 1 < ROWS {
                 state.cursor_row += 1;
             }
             state.cursor_col = 0;
+        }
+        // CR does nothing in pop-on and paint-on captions.
+    }
+
+    /// Drops everything outside the roll-up window: only the last `depth` rows
+    /// ending at the base row are part of a roll-up caption.
+    fn clear_outside_rollup_window(state: &mut ChannelState) {
+        let Mode::RollUp(depth) = state.mode else {
+            return;
+        };
+        let base = state.cursor_row.min(ROWS - 1);
+        let top = base.saturating_sub(depth.max(1) as usize - 1);
+        for (row, line) in state.displayed.iter_mut().enumerate() {
+            if row < top || row > base {
+                *line = [' '; COLS];
+            }
         }
     }
 
@@ -446,6 +475,7 @@ impl Cea608Decoder {
         };
         state.cursor_row = row.saturating_sub(1).min(ROWS - 1);
         state.cursor_col = indent.min(COLS - 1);
+        Self::clear_outside_rollup_window(state);
     }
 
     fn put_char(&mut self, channel: usize, c: char) {
@@ -691,6 +721,35 @@ mod tests {
     }
 
     #[test]
+    fn roll_up_base_move_drops_lines_outside_the_window() {
+        let mut dec = Cea608Decoder::new();
+        pair(&mut dec, 1, 0x14, 0x25); // RU2
+        pair(&mut dec, 1, 0x14, 0x70); // PAC row 15
+        pair(&mut dec, 1, b'A', b'B');
+        pair(&mut dec, 1, 0x14, 0x2D); // CR
+        pair(&mut dec, 1, b'C', b'D');
+        assert_eq!(dec.channel_text(Channel::Cc1), "AB\nCD");
+        // Move the base up to row 13: rows 14 and 15 are no longer part of
+        // the roll-up window and must not linger in every later cue.
+        pair(&mut dec, 1, 0x13, 0x60); // PAC row 13
+        assert_eq!(dec.channel_text(Channel::Cc1), "");
+        pair(&mut dec, 1, b'E', b'F');
+        assert_eq!(dec.channel_text(Channel::Cc1), "EF");
+    }
+
+    #[test]
+    fn carriage_return_does_nothing_in_pop_on() {
+        let mut dec = Cea608Decoder::new();
+        pair(&mut dec, 1, 0x14, 0x20); // RCL
+        pair(&mut dec, 1, 0x14, 0x70); // PAC row 15
+        pair(&mut dec, 1, b'A', b'B');
+        pair(&mut dec, 1, 0x14, 0x2D); // CR
+        pair(&mut dec, 1, b'C', b'D');
+        pair(&mut dec, 1, 0x14, 0x2F); // EOC
+        assert_eq!(dec.channel_text(Channel::Cc1), "ABCD");
+    }
+
+    #[test]
     fn cc2_control_codes_route_to_the_second_channel() {
         let mut dec = Cea608Decoder::new();
         pair(&mut dec, 1, 0x1C, 0x29); // RDC on data channel 2
@@ -811,6 +870,37 @@ mod tests {
         pair(&mut dec, 2, 0x0F, 0x40); // XDS end + checksum
         pair(&mut dec, 2, b'Z', b'Z');
         assert_eq!(dec.channel_text(Channel::Cc3), "ZZ");
+    }
+
+    /// Field 2 carries XDS, not captions, until a CC3/CC4 control code says
+    /// otherwise. XDS bytes (observed live: "Fox", "H@", the end code and
+    /// data that follows it) must never land in CC1's screen.
+    #[test]
+    fn xds_bytes_never_reach_a_caption_channel() {
+        let mut dec = Cea608Decoder::new();
+        for (b1, b2) in [
+            (0x8F, 0x57), // XDS end from an earlier packet
+            (0x01, 0x08), // XDS start
+            (0xD0, 0xC1), // data
+            (0xC8, 0x40), // data: "H@"
+            (0x01, 0x85), // start
+            (0x8F, 0xE3), // end
+            (0xE6, 0xE5), // data delivered after the end (PTS reordering)
+            (0x4C, 0xE9),
+            (0x46, 0xEF), // "Fo"
+            (0x8F, 0x3E), // end
+        ] {
+            pair(&mut dec, 2, b1, b2);
+        }
+        for channel in Channel::ALL {
+            assert_eq!(dec.channel_text(channel), "", "{channel:?}");
+        }
+        // A real CC3 caption still decodes afterwards.
+        pair(&mut dec, 2, 0x15, 0x29); // RDC
+        pair(&mut dec, 2, 0x15, 0x70); // PAC
+        pair(&mut dec, 2, b'O', b'K');
+        assert_eq!(dec.channel_text(Channel::Cc3), "OK");
+        assert_eq!(dec.channel_text(Channel::Cc1), "");
     }
 
     #[test]

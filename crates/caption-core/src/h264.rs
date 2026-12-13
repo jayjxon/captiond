@@ -79,6 +79,17 @@ impl H264SeiParser {
         }
     }
 
+    /// Drops partial NAL state after a stream discontinuity.
+    pub fn reset(&mut self) {
+        self.zeros = 0;
+        self.expecting_header = false;
+        self.collecting = false;
+        self.nal.clear();
+        self.overflow = false;
+        self.current_pts = None;
+        self.nal_pts = None;
+    }
+
     pub fn stats(&self) -> H264Stats {
         self.stats
     }

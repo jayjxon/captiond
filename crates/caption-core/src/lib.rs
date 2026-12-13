@@ -29,8 +29,12 @@ pub mod cea708;
 pub mod h264;
 pub mod ts;
 
-use std::collections::VecDeque;
+use std::{
+    cmp::Reverse,
+    collections::{BinaryHeap, VecDeque},
+};
 
+use h264::CcSink;
 use serde::{Deserialize, Serialize};
 
 /// Ticks per second: MPEG-TS PTS is a 90 kHz clock.
@@ -380,6 +384,56 @@ impl h264::CcSink for CcView<'_> {
     }
 }
 
+/// One caption byte group waiting for its place in presentation order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum CcItem {
+    /// A CEA-608 byte pair on field 1 or 2.
+    Field608 { field: u8, b1: u8, b2: u8 },
+    /// Two bytes of a DTVCC (CEA-708) packet.
+    Dtvcc708 { data: [u8; 2], packet_start: bool },
+}
+
+/// A queued byte group; ordered by PTS, then by arrival.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct PendingCc {
+    pts: i64,
+    seq: u64,
+    item: CcItem,
+}
+
+/// Collects caption bytes with their PTS instead of decoding them at once.
+///
+/// The 608/708 byte streams are serial in *presentation* order, but H.264 SEI
+/// data arrives in decode order: with B-frames, a later picture's captions can
+/// arrive before an earlier one's, interleaving the byte stream character by
+/// character. The pipeline drains this queue in PTS order before decoding.
+struct PendingSink<'a> {
+    pending: &'a mut BinaryHeap<Reverse<PendingCc>>,
+    next_seq: &'a mut u64,
+    fallback_pts: i64,
+}
+
+impl PendingSink<'_> {
+    fn push(&mut self, pts: Option<i64>, item: CcItem) {
+        self.pending.push(Reverse(PendingCc {
+            pts: pts.unwrap_or(self.fallback_pts),
+            seq: *self.next_seq,
+            item,
+        }));
+        *self.next_seq += 1;
+    }
+}
+
+impl h264::CcSink for PendingSink<'_> {
+    fn cc_608(&mut self, field: u8, b1: u8, b2: u8, pts: Option<i64>) {
+        self.push(pts, CcItem::Field608 { field, b1, b2 });
+    }
+
+    fn cc_708(&mut self, data: [u8; 2], packet_start: bool, pts: Option<i64>) {
+        self.push(pts, CcItem::Dtvcc708 { data, packet_start });
+    }
+}
+
 /// The whole decode chain, minus the TS demuxer.
 struct Pipeline {
     h264: h264::H264SeiParser,
@@ -390,7 +444,15 @@ struct Pipeline {
     writer608: CueWriter,
     writer708: CueWriter,
     channel608: cea608::Channel,
+    /// Decode-time of the newest caption byte group handed to the decoders.
     last_pts: i64,
+    /// Newest unwrapped PTS seen on input, including not-yet-decoded groups.
+    max_pts: i64,
+    /// Whether any PES carried a PTS. Without one there is nothing to reorder.
+    seen_pts: bool,
+    /// Caption byte groups waiting to be decoded in presentation order.
+    pending: BinaryHeap<Reverse<PendingCc>>,
+    next_seq: u64,
     /// Added to clock ticks after a backward PTS jump, so cue time keeps
     /// advancing instead of freezing.
     pts_offset: i64,
@@ -399,6 +461,10 @@ struct Pipeline {
 /// A backward PES PTS step larger than this is a discontinuity (channel
 /// change, encoder restart), not B-frame reordering.
 const DISCONTINUITY_BACKWARD_TICKS: i64 = 45_000;
+/// How far caption bytes are held to undo B-frame reordering: one second at
+/// the 90 kHz clock. Real reordering is a few frames; the cap bounds latency
+/// and memory on a stream that never advances its PTS.
+const REORDER_WINDOW_TICKS: i64 = 90_000;
 
 impl Pipeline {
     fn new(options: CaptionOptions) -> Self {
@@ -412,14 +478,36 @@ impl Pipeline {
             writer708: CueWriter::default(),
             channel608: options.channel_608.channel(),
             last_pts: 0,
+            max_pts: 0,
+            seen_pts: false,
+            pending: BinaryHeap::new(),
+            next_seq: 0,
             pts_offset: 0,
         }
     }
 
     /// Drops partially decoded state after a stream discontinuity: a new
     /// stream must not inherit an old screen, DTVCC packet or open cue.
+    ///
+    /// Byte groups already parsed are decoded first, in order, so a routine
+    /// continuity gap does not silently discard up to a reorder window of
+    /// captions; then every decoder and the open cue start over.
     fn reset_after_discontinuity(&mut self) {
+        // Finish the NAL still buffered (the parser only completes one when
+        // the next start code arrives), decode everything parsed, then start
+        // over: a routine continuity gap must not discard a reorder window of
+        // captions.
+        {
+            let mut sink = PendingSink {
+                pending: &mut self.pending,
+                next_seq: &mut self.next_seq,
+                fallback_pts: self.last_pts,
+            };
+            self.h264.flush(&mut sink);
+        }
+        self.drain_pending(true);
         self.raw.reset();
+        self.h264.reset();
         self.d608.reset();
         self.d708.reset();
         self.writer608.flush(self.last_pts);
@@ -427,32 +515,68 @@ impl Pipeline {
     }
 
     fn finish(&mut self) {
-        let mut view = CcView {
-            d608: &mut self.d608,
-            d708: &mut self.d708,
-            writer608: &mut self.writer608,
-            writer708: &mut self.writer708,
-            channel608: self.channel608,
-            fallback_pts: self.last_pts,
-        };
-        self.h264.flush(&mut view);
+        {
+            let mut sink = PendingSink {
+                pending: &mut self.pending,
+                next_seq: &mut self.next_seq,
+                fallback_pts: self.last_pts,
+            };
+            self.h264.flush(&mut sink);
+        }
+        self.drain_pending(true);
         self.writer608.flush(self.last_pts);
         self.writer708.flush(self.last_pts);
     }
 
-    /// Unwraps a PES PTS and keeps caption time monotonic: PTS is presentation
-    /// order and may step backwards around B-frames. A large backward jump is
-    /// a discontinuity: the clock is rebased and stale decode state dropped.
+    /// Decodes queued byte groups whose position is settled: everything older
+    /// than the reorder window, or all of them (`force`, at end of stream).
+    fn drain_pending(&mut self, force: bool) {
+        let cutoff = if force || !self.seen_pts {
+            i64::MAX
+        } else {
+            self.max_pts - REORDER_WINDOW_TICKS
+        };
+        while self
+            .pending
+            .peek()
+            .is_some_and(|Reverse(pending)| pending.pts <= cutoff)
+        {
+            let Some(Reverse(pending)) = self.pending.pop() else {
+                break;
+            };
+            let mut view = CcView {
+                d608: &mut self.d608,
+                d708: &mut self.d708,
+                writer608: &mut self.writer608,
+                writer708: &mut self.writer708,
+                channel608: self.channel608,
+                fallback_pts: self.last_pts,
+            };
+            match pending.item {
+                CcItem::Field608 { field, b1, b2 } => {
+                    view.cc_608(field, b1, b2, Some(pending.pts));
+                }
+                CcItem::Dtvcc708 { data, packet_start } => {
+                    view.cc_708(data, packet_start, Some(pending.pts));
+                }
+            }
+            self.last_pts = self.last_pts.max(pending.pts);
+        }
+    }
+
+    /// Unwraps a PES PTS and keeps caption time monotonic across real
+    /// discontinuities. Small backward steps are B-frame reordering and are
+    /// left alone: the reorder queue puts them back in presentation order.
     fn ticks(&mut self, pts: Option<u64>) -> Option<i64> {
         pts.map(|raw| {
             let mut ticks = self.clock.update(raw) + self.pts_offset;
-            if ticks + DISCONTINUITY_BACKWARD_TICKS < self.last_pts {
-                self.pts_offset += self.last_pts + 1 - ticks;
-                ticks = self.last_pts + 1;
+            if ticks + DISCONTINUITY_BACKWARD_TICKS < self.max_pts {
+                self.pts_offset += self.max_pts + 1 - ticks;
+                ticks = self.max_pts + 1;
                 self.reset_after_discontinuity();
             }
-            let ticks = ticks.max(self.last_pts);
-            self.last_pts = ticks;
+            self.max_pts = self.max_pts.max(ticks);
+            self.seen_pts = true;
             ticks
         })
     }
@@ -487,28 +611,30 @@ impl Pipeline {
 impl ts::ElementaryStreamSink for Pipeline {
     fn video_pes(&mut self, payload: &[u8], pts: Option<u64>) {
         let ticks = self.ticks(pts);
-        let mut view = CcView {
-            d608: &mut self.d608,
-            d708: &mut self.d708,
-            writer608: &mut self.writer608,
-            writer708: &mut self.writer708,
-            channel608: self.channel608,
-            fallback_pts: self.last_pts,
-        };
-        self.h264.push(payload, ticks, &mut view);
+        let fallback_pts = ticks.unwrap_or(self.last_pts);
+        {
+            let mut sink = PendingSink {
+                pending: &mut self.pending,
+                next_seq: &mut self.next_seq,
+                fallback_pts,
+            };
+            self.h264.push(payload, ticks, &mut sink);
+        }
+        self.drain_pending(false);
     }
 
     fn caption_pes(&mut self, payload: &[u8], pts: Option<u64>) {
         let ticks = self.ticks(pts);
-        let mut view = CcView {
-            d608: &mut self.d608,
-            d708: &mut self.d708,
-            writer608: &mut self.writer608,
-            writer708: &mut self.writer708,
-            channel608: self.channel608,
-            fallback_pts: self.last_pts,
-        };
-        self.raw.push(payload, ticks, &mut view);
+        let fallback_pts = ticks.unwrap_or(self.last_pts);
+        {
+            let mut sink = PendingSink {
+                pending: &mut self.pending,
+                next_seq: &mut self.next_seq,
+                fallback_pts,
+            };
+            self.raw.push(payload, ticks, &mut sink);
+        }
+        self.drain_pending(false);
     }
 
     fn discontinuity(&mut self) {
@@ -601,6 +727,7 @@ pub fn extract_webvtt_from_ts(bytes: &[u8], options: CaptionOptions) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ts::ElementaryStreamSink;
 
     #[test]
     fn pts_clock_handles_wrap() {
@@ -698,14 +825,80 @@ mod tests {
     }
 
     #[test]
-    fn caption_pts_stays_monotonic() {
+    fn pts_reordering_is_preserved_until_the_reorder_queue() {
         let mut p = Pipeline::new(CaptionOptions::default());
         assert_eq!(p.ticks(Some(1000)), Some(0));
         assert_eq!(p.ticks(Some(2000)), Some(1000));
-        // A B-frame PTS goes backwards: caption time must not.
-        assert_eq!(p.ticks(Some(1500)), Some(1000));
+        // A B-frame PTS goes backwards: kept as-is so the queue can put it
+        // back in presentation order (it is not a discontinuity).
+        assert_eq!(p.ticks(Some(1500)), Some(500));
         assert_eq!(p.ticks(Some(3000)), Some(2000));
         assert_eq!(p.ticks(None), None);
+    }
+
+    #[test]
+    fn large_backward_pts_step_is_a_discontinuity() {
+        let mut p = Pipeline::new(CaptionOptions::default());
+        assert_eq!(p.ticks(Some(1000)), Some(0));
+        assert_eq!(p.ticks(Some(200_000)), Some(199_000));
+        // Two seconds back: rebased just past the newest time, not reordered.
+        assert_eq!(p.ticks(Some(2_000)), Some(199_001));
+        assert_eq!(p.max_pts, 199_001);
+    }
+
+    #[test]
+    fn captions_without_pts_are_not_held_for_reordering() {
+        let mut p = Pipeline::new(CaptionOptions::default());
+        p.video_pes(&sei_nal(&caption_triplets(&[(b'H', b'I')])), None);
+        p.finish();
+        assert_eq!(p.d608.channel_text(cea608::Channel::Cc1), "HI");
+    }
+
+    /// FOX NEWS HD, captured live: a character pair arrives before the PAC
+    /// that positions it (B-frame decode order). Decoded in arrival order the
+    /// stray pair stays on row 1 forever; in presentation order it is one row.
+    #[test]
+    fn observed_b_frame_order_does_not_leave_stale_rows() {
+        let mut stream = base_stream(false);
+        let mut cc = 0u8;
+        for (pts, pair) in [
+            (323_657_370u64, (b'F', b'o')),
+            (323_651_340, (0x14, 0x52)), // PAC row 14, indent 4
+            (323_666_370, (b'r', b'd')),
+        ] {
+            push_stream(
+                &mut stream,
+                VIDEO_PID,
+                &pes(0xE0, pts, &sei_nal(&caption_triplets(&[pair]))),
+                &mut cc,
+            );
+        }
+        let cues = extract_captions_from_ts(&stream, enabled());
+        assert_eq!(cues.len(), 1, "{cues:?}");
+        assert_eq!(cues[0].text, "    Ford");
+    }
+
+    #[test]
+    fn caption_pairs_are_decoded_in_presentation_order() {
+        let mut stream = base_stream(false);
+        let mut cc = 0u8;
+        // PES packets arrive in decode order: 90k, 96k, then the B-frame
+        // at 93k. Presentation order is 90k, 93k, 96k.
+        for (pts, pair) in [
+            (90_000, (b'A', b'B')),
+            (96_000, (b'E', b'F')),
+            (93_000, (b'C', b'D')),
+        ] {
+            push_stream(
+                &mut stream,
+                VIDEO_PID,
+                &pes(0xE0, pts, &sei_nal(&caption_triplets(&[pair]))),
+                &mut cc,
+            );
+        }
+        let cues = extract_captions_from_ts(&stream, enabled());
+        assert_eq!(cues.len(), 1, "{cues:?}");
+        assert_eq!(cues[0].text, "ABCDEF");
     }
 
     #[test]
