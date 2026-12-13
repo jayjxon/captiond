@@ -46,12 +46,31 @@ port `9192` inside the container.
 
 ## Configuration
 
-`captiond` is configured through environment variables. The sidecar is still
-under construction: variable names, defaults and meanings are documented here
-once `crates/captiond` defines them.
+`captiond` is configured through environment variables only. Credentials are
+required; everything else has a default.
 
 | Variable | Default | Description |
 |---|---|---|
+| `DISPATCHARR_URL` | `http://dispatcharr:9191` | Dispatcharr base URL |
+| `DISPATCHARR_USER` / `DISPATCHARR_PASSWORD` | fall back to `REMUX_XC_USER` / `REMUX_XC_PASSWORD` | Xtream credentials, the same source of truth as remux |
+| `CAPTIOND_LISTEN` | `0.0.0.0:9192` | HTTP listen address |
+| `CAPTIOND_UPSTREAM_FORMAT` | `auto` | `ts`, `hls` or `auto` (`auto` resolves to `ts`: one connection, no playlist bookkeeping) |
+| `CAPTIOND_LIVE_PATH_TEMPLATE` | `/live/{user}/{pass}/{channel_id}.ts` | Upstream live path. Placeholders: `{user}`, `{pass}`/`{password}`, `{channel_id}`/`{id}` |
+| `CAPTIOND_HLS_PATH_TEMPLATE` | live template with `.ts` swapped for `.m3u8` | Upstream HLS playlist path, same placeholders |
+| `CAPTIOND_CHANNEL_REFRESH_SECS` | `300` | Channel list cache TTL; a miss re-resolves sooner |
+| `CAPTION_608_CHANNEL` | `cc1` | CEA-608 channel to render: `cc1`..`cc4` |
+| `CAPTION_708_SERVICE` | `1` | CEA-708 service to render: `1`..`63` |
+| `CAPTIOND_SEGMENT_SECS` | `4` | HLS subtitle segment length |
+| `CAPTIOND_HLS_WINDOW` | `10` | Subtitle segments kept in the rolling playlist |
+| `CAPTIOND_VTT_MAX_CUES` | `512` | Cue history kept per caption option set (bounded memory) |
+| `CAPTIOND_LINGER_SECS` | `15` | How long a session keeps its upstream connection after the last subscriber leaves |
+| `CAPTIOND_UPSTREAM_MAX_FAILURES` | `5` | Consecutive upstream failures before a session gives up |
+| `CAPTIOND_REQUEST_TIMEOUT_SECS` | `15` | Timeout for non-streaming upstream requests |
+| `RUST_LOG` | `captiond=info,warn` | `tracing-subscriber` filter |
+
+`CAPTION_608_CHANNEL` and `CAPTION_708_SERVICE` deliberately use the same names
+as remux's configuration. Per-request overrides are available on the WebVTT
+endpoint: `/vtt/{channel}.vtt?cc=cc2&service=2`.
 
 ## Status
 
