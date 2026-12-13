@@ -22,7 +22,7 @@ use crate::{
     error::ApiError,
     hls::{HlsProxy, SegmentError, master_playlist},
     playlist,
-    segmenter::{cue_block, empty_playlist},
+    segmenter::cue_block,
     session::{SessionManager, Subscriber},
     upstream::UpstreamClient,
 };
@@ -409,11 +409,14 @@ async fn subs_playlist(
         channel_608: state.config.caption_608_channel,
         service_708: state.config.caption_708_service,
     };
-    let playlist = match state.sessions.peek(&channel, options) {
-        Some(subscriber) => subscriber.playlist(),
-        None => empty_playlist(state.config.segment_secs),
-    };
-    Ok(hls_response(playlist))
+    // A player polling the subtitle rendition is a legitimate entry point, so
+    // this ensures the caption session exists instead of waiting for a /vtt
+    // viewer. Individual segment fetches still use `peek` (see `subs_segment`)
+    // so a stale sequence number cannot mint a session. The video HLS proxy
+    // and the caption session share Dispatcharr's upstream worker, so a video
+    // client plus this session costs no extra provider slot.
+    let subscriber = acquire(&state, &channel, options).await?;
+    Ok(hls_response(subscriber.playlist()))
 }
 
 async fn subs_segment(

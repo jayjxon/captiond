@@ -940,22 +940,54 @@ async fn two_subscribers_share_one_upstream_connection() {
     assert_eq!(harness.stats.active_streams.load(Ordering::SeqCst), 1);
 }
 
+/// A player that never opens `/vtt` still gets the subtitle rendition:
+/// polling the subtitle playlist ensures the caption session, and the video
+/// HLS proxy shares the same upstream worker.
 #[tokio::test]
-async fn subtitle_playlist_without_a_session_is_empty_and_starts_nothing() {
+async fn player_flow_fills_the_subtitle_rendition_without_a_vtt_client() {
     let harness = harness().await;
-    let playlist = harness
+    let master = harness
         .client
-        .get(format!("{}/hls/1/subs.m3u8", harness.app))
+        .get(format!("{}/hls/1/master.m3u8", harness.app))
         .send()
         .await
         .unwrap()
         .text()
         .await
         .unwrap();
-    assert!(playlist.contains("#EXT-X-TARGETDURATION:1"), "{playlist}");
-    assert!(!playlist.contains("#EXTINF"), "{playlist}");
-    assert_eq!(harness.stats.live_requests.load(Ordering::SeqCst), 0);
+    assert!(master.contains("URI=\"subs.m3u8\""), "{master}");
+    let video = harness
+        .client
+        .get(format!("{}/hls/1/video.m3u8", harness.app))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(video.status(), StatusCode::OK);
 
+    let playlist = wait_for_playlist(&harness, "1", |playlist| playlist.contains("#EXTINF")).await;
+    let seq = playlist
+        .lines()
+        .find_map(|line| line.strip_prefix("subs/"))
+        .and_then(|line| line.strip_suffix(".vtt"))
+        .and_then(|seq| seq.parse::<u64>().ok())
+        .expect("segment in playlist");
+    let segment = harness
+        .client
+        .get(format!("{}/hls/1/subs/{seq}.vtt", harness.app))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(segment.starts_with("WEBVTT"), "{segment}");
+    assert!(segment.contains("X-TIMESTAMP-MAP=MPEGTS:"), "{segment}");
+}
+
+/// Segments are read-only: a stale sequence number must not start a session.
+#[tokio::test]
+async fn subtitle_segment_without_a_session_is_404_and_starts_nothing() {
+    let harness = harness().await;
     let segment = harness
         .client
         .get(format!("{}/hls/1/subs/0.vtt", harness.app))
@@ -963,6 +995,7 @@ async fn subtitle_playlist_without_a_session_is_empty_and_starts_nothing() {
         .await
         .unwrap();
     assert_eq!(segment.status(), StatusCode::NOT_FOUND);
+    assert_eq!(harness.stats.live_requests.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
