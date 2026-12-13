@@ -10,6 +10,7 @@
 //! - [`segmenter`]: cuts the cue stream into HLS subtitle segments.
 //! - [`session`]: one shared upstream connection per channel, many subscribers.
 //! - [`hls`]: pass-through HLS proxy for the video rendition.
+//! - [`playlist`]: the M3U channel list for Remux's `iptv-m3u` addon.
 //! - [`http`]: the axum routes.
 
 pub mod channels;
@@ -17,6 +18,7 @@ pub mod config;
 pub mod error;
 pub mod hls;
 pub mod http;
+pub mod playlist;
 pub mod pts;
 pub mod segmenter;
 pub mod session;

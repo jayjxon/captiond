@@ -6,7 +6,7 @@ use axum::{
     Json, Router,
     body::Body,
     extract::{Path, Query, Request, State},
-    http::{StatusCode, header},
+    http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::get,
@@ -21,6 +21,7 @@ use crate::{
     config::Config,
     error::ApiError,
     hls::{HlsProxy, SegmentError, master_playlist},
+    playlist,
     segmenter::{cue_block, empty_playlist},
     session::{SessionManager, Subscriber},
     upstream::UpstreamClient,
@@ -63,6 +64,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/channels", get(channels))
+        .route("/playlist.m3u", get(playlist))
         .route("/vtt/{file}", get(vtt).head(vtt_head))
         .route("/hls/{channel}/master.m3u8", get(master).head(channel_head))
         .route(
@@ -97,10 +99,12 @@ fn constant_time_eq(presented: &[u8], expected: &[u8]) -> bool {
     difference == 0
 }
 
-/// Requires `?token=` on `/vtt/` and `/hls/` when `CAPTIOND_TOKEN` is set.
+/// Requires `?token=` on `/vtt/`, `/hls/` and `/playlist.m3u` when
+/// `CAPTIOND_TOKEN` is set.
 async fn require_token(State(state): State<AppState>, request: Request, next: Next) -> Response {
     let path = request.uri().path();
-    let protected = path.starts_with("/vtt/") || path.starts_with("/hls/");
+    let protected =
+        path.starts_with("/vtt/") || path.starts_with("/hls/") || path == "/playlist.m3u";
     let expected = state.config.token.as_bytes();
     if !protected || expected.is_empty() {
         return next.run(request).await;
@@ -118,6 +122,26 @@ async fn require_token(State(state): State<AppState>, request: Request, next: Ne
 
 async fn health() -> &'static str {
     "ok\n"
+}
+
+/// M3U playlist of every channel, for Remux's `iptv-m3u` addon.
+async fn playlist(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
+    let entries = state
+        .registry
+        .playlist_entries()
+        .await
+        .map_err(|error| ApiError::from_upstream(&error))?;
+    let body = playlist::render(
+        &entries,
+        &playlist::request_base(&headers),
+        &state.config.token,
+    );
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, playlist::CONTENT_TYPE)
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from(body))
+        .expect("valid response"))
 }
 
 async fn channels(State(state): State<AppState>) -> Result<Json<Vec<ChannelInfo>>, ApiError> {

@@ -10,7 +10,7 @@
 //! description only, and callers log [`Config::redacted_url`] when they must
 //! show one.
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use futures::StreamExt;
 use reqwest::{Client, Response, StatusCode};
@@ -233,6 +233,35 @@ impl UpstreamClient {
             );
         }
         Ok(channels)
+    }
+
+    /// Fetches the Xtream category list as id → name (for `group-title`).
+    pub async fn fetch_live_categories(&self) -> Result<HashMap<i64, String>, UpstreamError> {
+        let response = self
+            .get_text_response(&self.config.api_url("get_live_categories"))
+            .await?;
+        let body = self.read_capped(response).await?;
+        let values = serde_json::from_slice::<Vec<serde_json::Value>>(&body).map_err(|error| {
+            UpstreamError::Invalid(format!("category list is not valid JSON: {error}"))
+        })?;
+        let mut categories = HashMap::new();
+        for value in values {
+            let id = value.get("category_id").and_then(|id| match id {
+                serde_json::Value::Number(number) => number.as_i64(),
+                serde_json::Value::String(text) => text.parse().ok(),
+                _ => None,
+            });
+            let name = value
+                .get("category_name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            if let Some(id) = id
+                && !name.is_empty()
+            {
+                categories.insert(id, name.to_string());
+            }
+        }
+        Ok(categories)
     }
 
     /// Opens the live TS stream. No whole-request timeout: the body is live,

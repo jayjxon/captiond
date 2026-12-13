@@ -38,6 +38,18 @@ fn de_opt_i64<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Optio
     })
 }
 
+fn de_opt_string<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(match value {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => (!text.is_empty()).then_some(text),
+        Some(Value::Number(number)) => Some(number.to_string()),
+        _ => None,
+    })
+}
+
 fn de_u32<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
     let value = Value::deserialize(deserializer)?;
     let number = match value {
@@ -63,6 +75,9 @@ pub struct Channel {
     pub category_id: Option<i64>,
     #[serde(default, rename = "stream_icon")]
     pub icon: Option<String>,
+    /// XMLTV channel id (`tvg-id` in the playlist), when the provider has one.
+    #[serde(default, rename = "epg_channel_id", deserialize_with = "de_opt_string")]
+    pub epg_channel_id: Option<String>,
 }
 
 impl Channel {
@@ -80,6 +95,24 @@ impl Channel {
     }
 }
 
+/// One channel with the display name of its category, for the M3U playlist.
+#[derive(Debug, Clone)]
+pub struct PlaylistChannel {
+    pub channel: Channel,
+    pub category: Option<String>,
+}
+
+/// Playlist order: by channel number (unnumbered channels last), then id.
+pub fn sort_playlist(entries: &mut [PlaylistChannel]) {
+    entries.sort_by_key(|entry| {
+        (
+            entry.channel.num.is_none(),
+            entry.channel.num.unwrap_or_default(),
+            entry.channel.id,
+        )
+    });
+}
+
 /// The public view of a channel (`GET /channels`).
 #[derive(Debug, Clone, Serialize)]
 pub struct ChannelInfo {
@@ -92,13 +125,19 @@ pub struct ChannelInfo {
 /// The cached list plus the indexes used to resolve it.
 struct RegistryState {
     channels: Arc<Vec<Channel>>,
+    /// `get_live_categories` as id → name, for `group-title`.
+    categories: Arc<HashMap<i64, String>>,
     by_id: HashMap<u32, usize>,
     by_slug: HashMap<String, usize>,
     fetched: Option<Instant>,
 }
 
 impl RegistryState {
-    fn new(channels: Vec<Channel>, fetched: Option<Instant>) -> Self {
+    fn new(
+        channels: Vec<Channel>,
+        categories: HashMap<i64, String>,
+        fetched: Option<Instant>,
+    ) -> Self {
         let channels = Arc::new(channels);
         let mut by_id = HashMap::with_capacity(channels.len());
         let mut by_slug = HashMap::with_capacity(channels.len());
@@ -112,6 +151,7 @@ impl RegistryState {
         }
         Self {
             channels,
+            categories: Arc::new(categories),
             by_id,
             by_slug,
             fetched,
@@ -163,7 +203,7 @@ impl ChannelRegistry {
         Self {
             config,
             upstream,
-            state: Mutex::new(RegistryState::new(Vec::new(), None)),
+            state: Mutex::new(RegistryState::new(Vec::new(), HashMap::new(), None)),
             refresh_lock: tokio::sync::Mutex::new(()),
         }
     }
@@ -216,9 +256,38 @@ impl ChannelRegistry {
         if channels.len() > MAX_CHANNELS {
             channels.truncate(MAX_CHANNELS);
         }
+        // Category names only feed `group-title`: a provider without the
+        // endpoint still gets a playlist, without it.
+        let categories = match self.upstream.fetch_live_categories().await {
+            Ok(categories) => categories,
+            Err(error) => {
+                tracing::debug!(%error, "live categories unavailable; omitting group-title");
+                HashMap::new()
+            }
+        };
         let mut state = lock(&self.state);
-        *state = RegistryState::new(channels, Some(Instant::now()));
+        *state = RegistryState::new(channels, categories, Some(Instant::now()));
         Ok(())
+    }
+
+    /// The channel list for the M3U playlist, in channel-number order, with
+    /// each channel's category name resolved from the cached list.
+    pub async fn playlist_entries(&self) -> Result<Vec<PlaylistChannel>, UpstreamError> {
+        let channels = self.list().await?;
+        let mut entries: Vec<PlaylistChannel> = {
+            let state = lock(&self.state);
+            channels
+                .iter()
+                .map(|channel| PlaylistChannel {
+                    category: channel
+                        .category_id
+                        .and_then(|id| state.categories.get(&id).cloned()),
+                    channel: channel.clone(),
+                })
+                .collect()
+        };
+        sort_playlist(&mut entries);
+        Ok(entries)
     }
 
     /// Resolves `query` (numeric id or name slug), re-resolving once on a miss.
@@ -255,25 +324,55 @@ mod tests {
             num: Some(id as i64),
             category_id: Some(1),
             icon: None,
+            epg_channel_id: None,
         }
     }
 
     fn state(channels: Vec<Channel>) -> RegistryState {
-        RegistryState::new(channels, None)
+        RegistryState::new(channels, HashMap::new(), None)
     }
 
     #[test]
     fn xtream_json_is_tolerant_of_types() {
         let json = r#"[
-            {"stream_id": 12, "name": "BBC One HD", "num": 1, "category_id": "5", "stream_icon": "http://x/i.png"},
-            {"stream_id": "13", "name": "ITV", "num": "2", "category_id": 6}
+            {"stream_id": 12, "name": "BBC One HD", "num": 1, "category_id": "5", "stream_icon": "http://x/i.png", "epg_channel_id": "bbc1.uk"},
+            {"stream_id": "13", "name": "ITV", "num": "2", "category_id": 6, "epg_channel_id": 42},
+            {"stream_id": 14, "name": "No EPG", "epg_channel_id": null}
         ]"#;
         let channels: Vec<Channel> = serde_json::from_str(json).unwrap();
         assert_eq!(channels[0].id, 12);
         assert_eq!(channels[0].num, Some(1));
         assert_eq!(channels[0].category_id, Some(5));
+        assert_eq!(channels[0].epg_channel_id.as_deref(), Some("bbc1.uk"));
         assert_eq!(channels[1].id, 13);
         assert_eq!(channels[1].num, Some(2));
+        assert_eq!(channels[1].epg_channel_id.as_deref(), Some("42"));
+        assert_eq!(channels[2].epg_channel_id, None);
+    }
+
+    #[test]
+    fn playlist_order_is_by_number_then_id() {
+        let mut entries: Vec<PlaylistChannel> = [
+            (30, None),
+            (9, Some(4)),
+            (20, None),
+            (8, Some(1)),
+            (7, Some(4)),
+        ]
+        .into_iter()
+        .map(|(id, num)| {
+            let mut channel = channel(id, &format!("Channel {id}"));
+            channel.num = num;
+            PlaylistChannel {
+                channel,
+                category: None,
+            }
+        })
+        .collect();
+        sort_playlist(&mut entries);
+        let order: Vec<u32> = entries.iter().map(|entry| entry.channel.id).collect();
+        // Numbered first, ascending; unnumbered last, by id.
+        assert_eq!(order, vec![8, 7, 9, 20, 30]);
     }
 
     #[test]
@@ -298,7 +397,7 @@ mod tests {
     fn indexes_are_rebuilt_on_replacement() {
         let mut state = state(vec![channel(1, "Old Name")]);
         assert!(state.find("new-name").is_none());
-        state = RegistryState::new(vec![channel(1, "New Name")], state.fetched);
+        state = RegistryState::new(vec![channel(1, "New Name")], HashMap::new(), state.fetched);
         assert!(state.find("old-name").is_none());
         assert_eq!(state.find("new-name").unwrap().id, 1);
     }

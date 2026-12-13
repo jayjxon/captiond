@@ -120,11 +120,26 @@ async fn api(State(mock): State<Mock>, Query(query): Query<HashMap<String, Strin
     {
         return (StatusCode::UNAUTHORIZED, "bad credentials").into_response();
     }
+    if query.get("action").map(String::as_str) == Some("get_live_categories") {
+        // String ids exercise the tolerant category parsing.
+        return Json(vec![
+            serde_json::json!({"category_id": "1", "category_name": "News"}),
+            serde_json::json!({"category_id": 2, "category_name": "Sports"}),
+        ])
+        .into_response();
+    }
     let channels: Vec<_> = mock
         .visible_channels()
         .iter()
         .map(|(id, name)| {
-            serde_json::json!({"stream_id": id, "name": name, "num": id, "category_id": 1})
+            serde_json::json!({
+                "stream_id": id,
+                "name": name,
+                "num": id,
+                "category_id": 1,
+                "epg_channel_id": format!("epg{id}"),
+                "stream_icon": format!("http://logo/{id}.png"),
+            })
         })
         .collect();
     Json(channels).into_response()
@@ -541,6 +556,120 @@ async fn health_and_channel_list() {
 }
 
 #[tokio::test]
+async fn playlist_lists_every_channel() {
+    let harness = harness().await;
+    let response = harness
+        .client
+        .get(format!("{}/playlist.m3u", harness.app))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "application/vnd.apple.mpegurl"
+    );
+    let body = response.text().await.unwrap();
+    let base = &harness.app;
+    assert_eq!(
+        body,
+        format!(
+            "#EXTM3U\n\
+             #EXTINF:-1 tvg-id=\"epg1\" tvg-chno=\"1\" tvg-name=\"BBC One HD\" tvg-logo=\"http://logo/1.png\" group-title=\"News\",BBC One HD\n\
+             {base}/hls/1/master.m3u8\n\
+             #EXTINF:-1 tvg-id=\"epg2\" tvg-chno=\"2\" tvg-name=\"ITV 1\" tvg-logo=\"http://logo/2.png\" group-title=\"News\",ITV 1\n\
+             {base}/hls/2/master.m3u8\n"
+        )
+    );
+}
+
+#[tokio::test]
+async fn playlist_uses_the_forwarded_base_url() {
+    let harness = harness().await;
+    let url = format!("{}/playlist.m3u", harness.app);
+    let forwarded = harness
+        .client
+        .get(&url)
+        .header("x-forwarded-proto", "https")
+        .header("x-forwarded-host", "captions.example.com")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        forwarded.contains("https://captions.example.com/hls/1/master.m3u8"),
+        "{forwarded}"
+    );
+    // No forwarded headers: the request's own Host is the base.
+    let direct = harness
+        .client
+        .get(&url)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        direct.contains(&format!("{}/hls/1/master.m3u8", harness.app)),
+        "{direct}"
+    );
+}
+
+#[tokio::test]
+async fn playlist_appends_the_token_only_when_configured() {
+    let harness = harness().await;
+    let body = harness
+        .client
+        .get(format!("{}/playlist.m3u", harness.app))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!body.contains("token="), "{body}");
+
+    let harness = harness_with(Mock::default(), |config| {
+        config.token = "s3cret".into();
+    })
+    .await;
+    let body = harness
+        .client
+        .get(format!("{}/playlist.m3u?token=s3cret", harness.app))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(body.contains("/hls/1/master.m3u8?token=s3cret"), "{body}");
+    assert!(body.contains("/hls/2/master.m3u8?token=s3cret"), "{body}");
+}
+
+#[tokio::test]
+async fn playlist_of_an_empty_registry_is_valid() {
+    let harness = harness_with(
+        Mock {
+            channels: Arc::new(Vec::new()),
+            ..Mock::default()
+        },
+        |_| {},
+    )
+    .await;
+    let response = harness
+        .client
+        .get(format!("{}/playlist.m3u", harness.app))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.text().await.unwrap(), "#EXTM3U\n");
+}
+
+#[tokio::test]
 async fn vtt_by_slug_and_id_emits_cues() {
     let harness = harness().await;
     let by_slug = harness
@@ -825,7 +954,7 @@ async fn token_gates_vtt_and_hls_but_not_health_or_channels() {
         config.token = "s3cret".into();
     })
     .await;
-    for path in ["/vtt/1.vtt", "/hls/1/master.m3u8"] {
+    for path in ["/vtt/1.vtt", "/hls/1/master.m3u8", "/playlist.m3u"] {
         let response = harness
             .client
             .get(format!("{}{}", harness.app, path))
@@ -864,6 +993,13 @@ async fn token_gates_vtt_and_hls_but_not_health_or_channels() {
         .await
         .unwrap();
     assert_eq!(hls.status(), StatusCode::OK);
+    let playlist = harness
+        .client
+        .get(format!("{}/playlist.m3u?token=s3cret", harness.app))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(playlist.status(), StatusCode::OK);
 }
 
 #[tokio::test]

@@ -8,6 +8,8 @@ them as:
 
 - **WebVTT** - `/vtt/{channel}.vtt`
 - **HLS subtitle renditions** - `/hls/{channel}/master.m3u8`
+- **M3U channel list** - `/playlist.m3u`, one entry per channel pointing at
+  its master playlist (for Remux's `iptv-m3u` addon)
 
 Nothing is transcoded: captions are parsed from the bitstream metadata
 (A/53 `cc_data` in H.264 SEI NAL units), so a single core handles many
@@ -66,7 +68,7 @@ required; everything else has a default.
 | `CAPTIOND_LINGER_SECS` | `15` | How long a session keeps its upstream connection after the last subscriber leaves |
 | `CAPTIOND_UPSTREAM_MAX_FAILURES` | `5` | Consecutive upstream failures before a session gives up |
 | `CAPTIOND_REQUEST_TIMEOUT_SECS` | `15` | Timeout for non-streaming upstream requests |
-| `CAPTIOND_TOKEN` | empty (no auth) | When set, every `/vtt/` and `/hls/` request must carry `?token=`; `/health` and `/channels` stay open |
+| `CAPTIOND_TOKEN` | empty (no auth) | When set, every `/vtt/`, `/hls/` and `/playlist.m3u` request must carry `?token=`; `/health` and `/channels` stay open |
 | `RUST_LOG` | `captiond=info,warn` | `tracing-subscriber` filter |
 
 `CAPTION_608_CHANNEL` and `CAPTION_708_SERVICE` deliberately use the same names
