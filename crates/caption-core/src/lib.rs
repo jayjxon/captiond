@@ -1,17 +1,1070 @@
-//! CEA-608/708 closed-caption extraction from MPEG-TS / H.264 streams.
+//! CEA-608/708 closed-caption extraction from MPEG-TS streams.
 //!
-//! The pipeline is layered:
-//! - [`ts`]: incremental MPEG-TS demuxer (PAT/PMT, PES assembly)
-//! - [`h264`]: H.264 Annex B scan + A/53 `cc_data` SEI extraction
-//! - [`cea608`]: CEA-608 decoder
-//! - [`cea708`]: CEA-708 (DTVCC) decoder
-//! - [`Captions`]: end-to-end extractor producing timed cues
+//! Captions in live IPTV are embedded in the H.264 video (ATSC A/53 `cc_data`
+//! in SEI user data, or a private-data caption PID), not carried as subtitle
+//! streams. This crate demuxes MPEG-TS ([`ts`]), scans H.264 SEI NALs
+//! ([`h264`]), decodes CEA-608 ([`cea608`]) and CEA-708 ([`cea708`]), and emits
+//! timed text ([`CaptionCue`], WebVTT/SRT). Video is never decoded or
+//! re-encoded.
+//!
+//! The public entry point is [`CaptionExtractor`]:
+//!
+//! ```
+//! use caption_core::{CaptionExtractor, CaptionOptions};
+//! let mut extractor = CaptionExtractor::new(CaptionOptions::default());
+//! let cues = extractor.push_ts(&[]); // feed TS bytes as they arrive
+//! let rest = extractor.flush();
+//! assert!(cues.is_empty() && rest.is_empty());
+//! ```
+//!
+//! # Provenance
+//!
+//! Snapshot of the `captions` module from the Remux repository
+//! (`jayjxon/remux`), branch `feat/cea608-708-captions` at commit `dd874ef7`,
+//! taken on 2026-12-12. The source was a moving target (still being edited
+//! upstream); this copy is a point-in-time snapshot, not a live mirror.
 
 pub mod cea608;
 pub mod cea708;
 pub mod h264;
 pub mod ts;
 
-mod extract;
+use std::collections::VecDeque;
 
-pub use extract::*;
+use serde::{Deserialize, Serialize};
+
+/// Ticks per second: MPEG-TS PTS is a 90 kHz clock.
+pub const TICKS_PER_SECOND: i64 = 90_000;
+/// Mask of the 33-bit MPEG-TS timestamp.
+pub const PTS_MASK: u64 = (1 << 33) - 1;
+/// Completed cues kept before the oldest are dropped.
+const MAX_CUES: usize = 512;
+
+/// The CEA-608 channel to render.
+#[derive(
+    Debug,
+    Default,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    strum_macros::EnumString,
+    strum_macros::Display,
+)]
+#[serde(rename_all = "lowercase")]
+#[strum(serialize_all = "lowercase")]
+pub enum Caption608Channel {
+    #[default]
+    Cc1,
+    Cc2,
+    Cc3,
+    Cc4,
+}
+
+impl Caption608Channel {
+    pub fn channel(self) -> cea608::Channel {
+        match self {
+            Caption608Channel::Cc1 => cea608::Channel::Cc1,
+            Caption608Channel::Cc2 => cea608::Channel::Cc2,
+            Caption608Channel::Cc3 => cea608::Channel::Cc3,
+            Caption608Channel::Cc4 => cea608::Channel::Cc4,
+        }
+    }
+}
+
+/// What the extractor decodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaptionOptions {
+    /// Master switch. When off, input is consumed but nothing is decoded.
+    pub enabled: bool,
+    /// CEA-708 caption service (1–63); 1 is the primary service.
+    pub service_708: u8,
+    /// CEA-608 channel to render.
+    pub channel_608: Caption608Channel,
+}
+
+impl Default for CaptionOptions {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            service_708: 1,
+            channel_608: Caption608Channel::Cc1,
+        }
+    }
+}
+
+/// One timed caption.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptionCue {
+    /// Start in 90 kHz ticks, relative to the first timestamp seen.
+    pub start_ticks: i64,
+    /// End in 90 kHz ticks, relative to the first timestamp seen.
+    pub end_ticks: i64,
+    /// The caption text, lines separated by `\n`.
+    pub text: String,
+}
+
+impl CaptionCue {
+    pub fn start_seconds(&self) -> f64 {
+        self.start_ticks as f64 / TICKS_PER_SECOND as f64
+    }
+
+    pub fn end_seconds(&self) -> f64 {
+        self.end_ticks as f64 / TICKS_PER_SECOND as f64
+    }
+
+    pub fn duration_ticks(&self) -> i64 {
+        self.end_ticks - self.start_ticks
+    }
+}
+
+fn format_timestamp(ticks: i64, vtt: bool) -> String {
+    let ticks = ticks.max(0);
+    let total_ms = (ticks * 1000 + TICKS_PER_SECOND / 2) / TICKS_PER_SECOND;
+    let ms = total_ms % 1000;
+    let total_s = total_ms / 1000;
+    let s = total_s % 60;
+    let m = (total_s / 60) % 60;
+    let h = total_s / 3600;
+    if vtt {
+        format!("{h:02}:{m:02}:{s:02}.{ms:03}")
+    } else {
+        format!("{h:02}:{m:02}:{s:02},{ms:03}")
+    }
+}
+
+/// Serialises cues as WebVTT.
+pub fn cues_to_webvtt(cues: &[CaptionCue]) -> String {
+    let mut out = String::from("WEBVTT\n\n");
+    for cue in cues {
+        if cue.end_ticks <= cue.start_ticks || cue.text.is_empty() {
+            continue;
+        }
+        out.push_str(&format!(
+            "{} --> {}\n{}\n\n",
+            format_timestamp(cue.start_ticks, true),
+            format_timestamp(cue.end_ticks, true),
+            cue.text
+        ));
+    }
+    out
+}
+
+/// Serialises cues as SubRip (SRT).
+pub fn cues_to_srt(cues: &[CaptionCue]) -> String {
+    let mut out = String::new();
+    let mut index = 1;
+    for cue in cues {
+        if cue.end_ticks <= cue.start_ticks || cue.text.is_empty() {
+            continue;
+        }
+        out.push_str(&format!(
+            "{index}\n{} --> {}\n{}\n\n",
+            format_timestamp(cue.start_ticks, false),
+            format_timestamp(cue.end_ticks, false),
+            cue.text
+        ));
+        index += 1;
+    }
+    out
+}
+
+/// Unwraps the 33-bit MPEG-TS PTS into a monotonic tick count relative to the
+/// first timestamp seen. Handles wrap-around and small backward steps.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct PtsClock {
+    last_raw: Option<u64>,
+    unwrapped: i64,
+    base: Option<i64>,
+}
+
+impl PtsClock {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Feeds one raw 33-bit PTS and returns its relative tick count.
+    pub fn update(&mut self, raw: u64) -> i64 {
+        let raw = raw & PTS_MASK;
+        if let Some(last) = self.last_raw {
+            let forward = raw.wrapping_sub(last) & PTS_MASK;
+            let delta = if forward >= (1 << 32) {
+                forward as i64 - (1 << 33)
+            } else {
+                forward as i64
+            };
+            self.unwrapped = self.unwrapped.saturating_add(delta);
+        }
+        self.last_raw = Some(raw);
+        let base = *self.base.get_or_insert(self.unwrapped);
+        self.unwrapped - base
+    }
+}
+
+/// An open caption whose end is not known yet.
+struct OpenCue {
+    start: i64,
+    text: String,
+}
+
+/// Turns changing visible text into timed cues.
+#[derive(Default)]
+struct CueWriter {
+    open: Option<OpenCue>,
+    done: VecDeque<CaptionCue>,
+}
+
+impl CueWriter {
+    /// Reports the text now on screen at `at`.
+    ///
+    /// Typed text (the new value extends the old one) grows the open cue in
+    /// place instead of producing one cue per character; a replacement closes
+    /// the old cue and opens a new one.
+    fn update(&mut self, text: &str, at: i64) {
+        let at = at.max(0);
+        match &mut self.open {
+            Some(open) if open.text == text => {}
+            Some(open) if !text.is_empty() && text.starts_with(open.text.as_str()) => {
+                open.text.clear();
+                open.text.push_str(text);
+            }
+            _ => {
+                if let Some(open) = self.open.take() {
+                    self.finish(open, at);
+                }
+                if !text.is_empty() {
+                    self.open = Some(OpenCue {
+                        start: at,
+                        text: text.to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    fn finish(&mut self, open: OpenCue, at: i64) {
+        if open.text.is_empty() || at <= open.start {
+            return;
+        }
+        // Merge with the previous cue only when the same text simply
+        // continues (no gap): a repeated caption later is its own cue.
+        if let Some(last) = self.done.back_mut()
+            && last.text == open.text
+            && open.start <= last.end_ticks + 1
+        {
+            last.end_ticks = last.end_ticks.max(at);
+            return;
+        }
+        if self.done.len() >= MAX_CUES {
+            self.done.pop_front();
+        }
+        self.done.push_back(CaptionCue {
+            start_ticks: open.start,
+            end_ticks: at,
+            text: open.text,
+        });
+    }
+
+    fn flush(&mut self, at: i64) {
+        if let Some(open) = self.open.take() {
+            // A caption still on screen at end of stream gets one second so it
+            // is not lost to a zero-length cue.
+            let end = if at > open.start {
+                at
+            } else {
+                open.start + TICKS_PER_SECOND
+            };
+            self.finish(open, end);
+        }
+    }
+
+    fn drain(&mut self, out: &mut Vec<CaptionCue>) {
+        out.extend(self.done.drain(..));
+    }
+}
+
+/// How a private-data caption PID payload is framed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RawMode {
+    /// ATSC `cc_data` triplets without the A/53 header.
+    Triplets,
+    /// Bare CEA-608 byte pairs (field 1).
+    Pairs,
+}
+
+/// Splits a private-data caption PID payload into caption bytes.
+#[derive(Default)]
+struct RawCaptionData {
+    buf: Vec<u8>,
+    mode: Option<RawMode>,
+}
+
+impl RawCaptionData {
+    fn reset(&mut self) {
+        self.buf.clear();
+        self.mode = None;
+    }
+
+    fn push(&mut self, payload: &[u8], pts: Option<i64>, sink: &mut impl h264::CcSink) {
+        self.buf.extend_from_slice(payload);
+        if self.mode.is_none() && self.buf.len() >= 6 {
+            // Two triplet-looking groups before assuming cc_data framing: a
+            // 608 pair stream can coincidentally start with one high-parity
+            // byte, but not with two matching marker patterns.
+            let triplet_like = |offset: usize| self.buf[offset] & 0xF8 == 0xF8;
+            let triplets = triplet_like(0) && triplet_like(3);
+            self.mode = Some(if triplets {
+                RawMode::Triplets
+            } else {
+                RawMode::Pairs
+            });
+        }
+        let group = match self.mode {
+            Some(RawMode::Triplets) => 3,
+            Some(RawMode::Pairs) => 2,
+            None => return,
+        };
+        let mut i = 0;
+        while i + group <= self.buf.len() {
+            let g = &self.buf[i..i + group];
+            if group == 3 {
+                if g[0] & 0xF8 == 0xF8 && g[0] & 0x04 != 0 {
+                    match g[0] & 0x03 {
+                        0 => sink.cc_608(1, g[1], g[2], pts),
+                        1 => sink.cc_608(2, g[1], g[2], pts),
+                        2 => sink.cc_708([g[1], g[2]], false, pts),
+                        _ => sink.cc_708([g[1], g[2]], true, pts),
+                    }
+                }
+            } else {
+                sink.cc_608(1, g[0], g[1], pts);
+            }
+            i += group;
+        }
+        self.buf.drain(..i);
+    }
+}
+
+/// The CcSink view over the decoders and their cue writers.
+struct CcView<'a> {
+    d608: &'a mut cea608::Cea608Decoder,
+    d708: &'a mut cea708::Cea708Decoder,
+    writer608: &'a mut CueWriter,
+    writer708: &'a mut CueWriter,
+    channel608: cea608::Channel,
+    fallback_pts: i64,
+}
+
+impl h264::CcSink for CcView<'_> {
+    fn cc_608(&mut self, field: u8, b1: u8, b2: u8, pts: Option<i64>) {
+        self.d608.push_pair(field, b1, b2);
+        let at = pts.unwrap_or(self.fallback_pts);
+        if let Some(text) = self.d608.take_display_text(self.channel608) {
+            self.writer608.update(text, at);
+        }
+    }
+
+    fn cc_708(&mut self, data: [u8; 2], packet_start: bool, pts: Option<i64>) {
+        let now = pts.unwrap_or(self.fallback_pts);
+        self.d708.push(data, packet_start, now);
+        let at = now + self.d708.delay_ticks();
+        if let Some(text) = self.d708.take_dirty_text() {
+            self.writer708.update(text, at);
+        }
+    }
+}
+
+/// The whole decode chain, minus the TS demuxer.
+struct Pipeline {
+    h264: h264::H264SeiParser,
+    d608: cea608::Cea608Decoder,
+    d708: cea708::Cea708Decoder,
+    raw: RawCaptionData,
+    clock: PtsClock,
+    writer608: CueWriter,
+    writer708: CueWriter,
+    channel608: cea608::Channel,
+    last_pts: i64,
+    /// Added to clock ticks after a backward PTS jump, so cue time keeps
+    /// advancing instead of freezing.
+    pts_offset: i64,
+}
+
+/// A backward PES PTS step larger than this is a discontinuity (channel
+/// change, encoder restart), not B-frame reordering.
+const DISCONTINUITY_BACKWARD_TICKS: i64 = 45_000;
+
+impl Pipeline {
+    fn new(options: CaptionOptions) -> Self {
+        Self {
+            h264: h264::H264SeiParser::new(),
+            d608: cea608::Cea608Decoder::new(),
+            d708: cea708::Cea708Decoder::new(options.service_708),
+            raw: RawCaptionData::default(),
+            clock: PtsClock::new(),
+            writer608: CueWriter::default(),
+            writer708: CueWriter::default(),
+            channel608: options.channel_608.channel(),
+            last_pts: 0,
+            pts_offset: 0,
+        }
+    }
+
+    /// Drops partially decoded state after a stream discontinuity: a new
+    /// stream must not inherit an old screen, DTVCC packet or open cue.
+    fn reset_after_discontinuity(&mut self) {
+        self.raw.reset();
+        self.d608.reset();
+        self.d708.reset();
+        self.writer608.flush(self.last_pts);
+        self.writer708.flush(self.last_pts);
+    }
+
+    fn finish(&mut self) {
+        let mut view = CcView {
+            d608: &mut self.d608,
+            d708: &mut self.d708,
+            writer608: &mut self.writer608,
+            writer708: &mut self.writer708,
+            channel608: self.channel608,
+            fallback_pts: self.last_pts,
+        };
+        self.h264.flush(&mut view);
+        self.writer608.flush(self.last_pts);
+        self.writer708.flush(self.last_pts);
+    }
+
+    /// Unwraps a PES PTS and keeps caption time monotonic: PTS is presentation
+    /// order and may step backwards around B-frames. A large backward jump is
+    /// a discontinuity: the clock is rebased and stale decode state dropped.
+    fn ticks(&mut self, pts: Option<u64>) -> Option<i64> {
+        pts.map(|raw| {
+            let mut ticks = self.clock.update(raw) + self.pts_offset;
+            if ticks + DISCONTINUITY_BACKWARD_TICKS < self.last_pts {
+                self.pts_offset += self.last_pts + 1 - ticks;
+                ticks = self.last_pts + 1;
+                self.reset_after_discontinuity();
+            }
+            let ticks = ticks.max(self.last_pts);
+            self.last_pts = ticks;
+            ticks
+        })
+    }
+
+    fn take_cues(&mut self) -> Vec<CaptionCue> {
+        let mut from_608 = Vec::new();
+        self.writer608.drain(&mut from_608);
+        let mut from_708 = Vec::new();
+        self.writer708.drain(&mut from_708);
+        // Many streams carry the same caption in both 608 and 708; fold a
+        // 708 cue into an overlapping 608 cue with identical text. Repeated
+        // captions within one decoder are kept apart.
+        for cue in from_708 {
+            let duplicate = from_608.iter().any(|kept| {
+                kept.text == cue.text
+                    && cue.start_ticks <= kept.end_ticks + TICKS_PER_SECOND / 2
+                    && kept.start_ticks <= cue.end_ticks + TICKS_PER_SECOND / 2
+            });
+            if !duplicate {
+                from_608.push(cue);
+            }
+        }
+        from_608.sort_by(|a, b| {
+            a.start_ticks
+                .cmp(&b.start_ticks)
+                .then_with(|| a.text.cmp(&b.text))
+        });
+        from_608
+    }
+}
+
+impl ts::ElementaryStreamSink for Pipeline {
+    fn video_pes(&mut self, payload: &[u8], pts: Option<u64>) {
+        let ticks = self.ticks(pts);
+        let mut view = CcView {
+            d608: &mut self.d608,
+            d708: &mut self.d708,
+            writer608: &mut self.writer608,
+            writer708: &mut self.writer708,
+            channel608: self.channel608,
+            fallback_pts: self.last_pts,
+        };
+        self.h264.push(payload, ticks, &mut view);
+    }
+
+    fn caption_pes(&mut self, payload: &[u8], pts: Option<u64>) {
+        let ticks = self.ticks(pts);
+        let mut view = CcView {
+            d608: &mut self.d608,
+            d708: &mut self.d708,
+            writer608: &mut self.writer608,
+            writer708: &mut self.writer708,
+            channel608: self.channel608,
+            fallback_pts: self.last_pts,
+        };
+        self.raw.push(payload, ticks, &mut view);
+    }
+
+    fn discontinuity(&mut self) {
+        self.reset_after_discontinuity();
+    }
+}
+
+/// Pull-based caption extractor: feed it TS bytes, take timed text out.
+///
+/// ```
+/// use caption_core::{CaptionExtractor, CaptionOptions};
+/// let mut extractor = CaptionExtractor::new(CaptionOptions { enabled: true, ..Default::default() });
+/// let cues = extractor.push_ts(&[]);
+/// assert!(cues.is_empty());
+/// ```
+pub struct CaptionExtractor {
+    demux: ts::TsDemuxer,
+    pipeline: Pipeline,
+    enabled: bool,
+}
+
+impl CaptionExtractor {
+    pub fn new(options: CaptionOptions) -> Self {
+        Self {
+            demux: ts::TsDemuxer::new(),
+            pipeline: Pipeline::new(options),
+            enabled: options.enabled,
+        }
+    }
+
+    /// Restricts extraction to one MPEG-TS program (the first by default).
+    pub fn select_program(&mut self, program_number: Option<u16>) {
+        self.demux.select_program(program_number);
+    }
+
+    /// Forces the private-data caption PID (for providers without a PMT
+    /// caption descriptor).
+    pub fn set_caption_pid(&mut self, pid: Option<u16>) {
+        self.demux.set_caption_pid(pid);
+    }
+
+    /// Feeds an arbitrary chunk of MPEG-TS bytes and returns the cues that
+    /// completed while doing so.
+    pub fn push_ts(&mut self, bytes: &[u8]) -> Vec<CaptionCue> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        self.demux.push(bytes, &mut self.pipeline);
+        self.pipeline.take_cues()
+    }
+
+    /// End of stream: closes open cues and returns what remains.
+    pub fn flush(&mut self) -> Vec<CaptionCue> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        self.demux.flush(&mut self.pipeline);
+        self.pipeline.finish();
+        self.pipeline.take_cues()
+    }
+
+    /// Returns the cues completed so far without closing the open one.
+    pub fn take_cues(&mut self) -> Vec<CaptionCue> {
+        self.pipeline.take_cues()
+    }
+
+    /// Takes the completed cues as a WebVTT document.
+    pub fn take_webvtt(&mut self) -> String {
+        cues_to_webvtt(&self.take_cues())
+    }
+
+    pub fn demux_stats(&self) -> ts::TsStats {
+        self.demux.stats()
+    }
+}
+
+/// Decodes a whole TS buffer and returns its cues.
+pub fn extract_captions_from_ts(bytes: &[u8], options: CaptionOptions) -> Vec<CaptionCue> {
+    let mut extractor = CaptionExtractor::new(options);
+    let mut cues = extractor.push_ts(bytes);
+    cues.extend(extractor.flush());
+    cues
+}
+
+/// Decodes a whole TS buffer and returns its cues as WebVTT.
+pub fn extract_webvtt_from_ts(bytes: &[u8], options: CaptionOptions) -> String {
+    cues_to_webvtt(&extract_captions_from_ts(bytes, options))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pts_clock_handles_wrap() {
+        let mut clock = PtsClock::new();
+        let near_wrap = PTS_MASK - 99;
+        assert_eq!(clock.update(near_wrap), 0);
+        // 100 ticks to the wrap, then 400 past it.
+        assert_eq!(clock.update(400), 500);
+    }
+
+    #[test]
+    fn pts_clock_handles_small_backward_steps() {
+        let mut clock = PtsClock::new();
+        assert_eq!(clock.update(10_000), 0);
+        assert_eq!(clock.update(20_000), 10_000);
+        assert_eq!(clock.update(15_000), 5_000);
+    }
+
+    #[test]
+    fn timestamp_formatting() {
+        assert_eq!(format_timestamp(0, true), "00:00:00.000");
+        assert_eq!(format_timestamp(90_000, true), "00:00:01.000");
+        assert_eq!(format_timestamp(90_000 + 45_000, false), "00:00:01,500");
+        assert_eq!(
+            format_timestamp(3_600 * TICKS_PER_SECOND, true),
+            "01:00:00.000"
+        );
+        assert_eq!(format_timestamp(-5, true), "00:00:00.000");
+    }
+
+    #[test]
+    fn webvtt_and_srt_output() {
+        let cues = vec![
+            CaptionCue {
+                start_ticks: 90_000,
+                end_ticks: 180_000,
+                text: "HELLO".into(),
+            },
+            CaptionCue {
+                start_ticks: 180_000,
+                end_ticks: 180_000,
+                text: "EMPTY".into(),
+            },
+        ];
+        assert_eq!(
+            cues_to_webvtt(&cues),
+            "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHELLO\n\n"
+        );
+        assert_eq!(
+            cues_to_srt(&cues),
+            "1\n00:00:01,000 --> 00:00:02,000\nHELLO\n\n"
+        );
+    }
+
+    #[test]
+    fn cue_writer_grows_typed_text_in_place() {
+        let mut w = CueWriter::default();
+        w.update("A", 0);
+        w.update("AB", 10);
+        w.update("ABC", 20);
+        w.flush(100);
+        let mut out = Vec::new();
+        w.drain(&mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].text, "ABC");
+        assert_eq!(out[0].start_ticks, 0);
+        assert_eq!(out[0].end_ticks, 100);
+    }
+
+    #[test]
+    fn cue_writer_replaces_captions() {
+        let mut w = CueWriter::default();
+        w.update("ONE", 0);
+        w.update("TWO", 50);
+        w.flush(100);
+        let mut out = Vec::new();
+        w.drain(&mut out);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].text, "ONE");
+        assert_eq!((out[0].start_ticks, out[0].end_ticks), (0, 50));
+        assert_eq!(out[1].text, "TWO");
+        assert_eq!((out[1].start_ticks, out[1].end_ticks), (50, 100));
+    }
+
+    #[test]
+    fn cue_history_is_capped() {
+        let mut w = CueWriter::default();
+        for n in 0..(MAX_CUES as i64 + 10) {
+            w.update(&format!("C{n}"), n * 10);
+            w.update("", n * 10 + 5);
+        }
+        let mut out = Vec::new();
+        w.drain(&mut out);
+        assert_eq!(out.len(), MAX_CUES);
+    }
+
+    #[test]
+    fn caption_pts_stays_monotonic() {
+        let mut p = Pipeline::new(CaptionOptions::default());
+        assert_eq!(p.ticks(Some(1000)), Some(0));
+        assert_eq!(p.ticks(Some(2000)), Some(1000));
+        // A B-frame PTS goes backwards: caption time must not.
+        assert_eq!(p.ticks(Some(1500)), Some(1000));
+        assert_eq!(p.ticks(Some(3000)), Some(2000));
+        assert_eq!(p.ticks(None), None);
+    }
+
+    #[test]
+    fn duplicate_608_and_708_cues_are_folded_but_repeats_are_kept() {
+        let mut p = Pipeline::new(CaptionOptions::default());
+        p.writer608.update("HI", 0);
+        p.writer608.update("", 1000);
+        p.writer708.update("HI", 10);
+        p.writer708.update("", 900);
+        let cues = p.take_cues();
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].text, "HI");
+
+        // The same text twice from one decoder is two captions, not a dup.
+        p.writer608.update("HI", 2000);
+        p.writer608.update("", 3000);
+        p.writer608.update("HI", 3100);
+        p.writer608.update("", 4000);
+        assert_eq!(p.take_cues().len(), 2);
+    }
+
+    // ── Synthetic MPEG-TS fixtures ──────────────────────────────────────────
+
+    const PAT_PID: u16 = 0x0000;
+    const PMT_PID: u16 = 0x0100;
+    const VIDEO_PID: u16 = 0x0101;
+    const DATA_PID: u16 = 0x0102;
+
+    fn ts_packet(pid: u16, pusi: bool, cc: u8, payload: &[u8]) -> Vec<u8> {
+        assert!(payload.len() <= 184);
+        let mut p = vec![0xFFu8; ts::TS_PACKET_SIZE];
+        p[0] = ts::TS_SYNC_BYTE;
+        p[1] = ((pusi as u8) << 6) | ((pid >> 8) as u8 & 0x1F);
+        p[2] = pid as u8;
+        p[3] = 0x10 | (cc & 0x0F);
+        p[4..4 + payload.len()].copy_from_slice(payload);
+        p
+    }
+
+    fn psi_payload(section: &[u8]) -> Vec<u8> {
+        let mut p = vec![0u8];
+        p.extend_from_slice(section);
+        p
+    }
+
+    fn pat_section() -> Vec<u8> {
+        let mut s = vec![0x00, 0xB0, 0x0D, 0x00, 0x01, 0xC1, 0x00, 0x00];
+        s.extend_from_slice(&1u16.to_be_bytes());
+        s.extend_from_slice(&(0xE000 | PMT_PID).to_be_bytes());
+        s.extend_from_slice(&[0, 0, 0, 0]);
+        s
+    }
+
+    fn pmt_section(with_data_pid: bool) -> Vec<u8> {
+        let mut streams = vec![(0x1B, VIDEO_PID, Vec::new())];
+        if with_data_pid {
+            // Private data with a CEA-608 caption service descriptor.
+            streams.push((0x06, DATA_PID, vec![0x86, 0x01, 0x00]));
+        }
+        let mut body = vec![0xC1, 0x00, 0x00];
+        body.extend_from_slice(&(0xE000 | VIDEO_PID).to_be_bytes());
+        body.extend_from_slice(&0xF000u16.to_be_bytes());
+        for (stream_type, pid, descriptors) in streams {
+            body.push(stream_type);
+            body.extend_from_slice(&(0xE000 | pid).to_be_bytes());
+            body.extend_from_slice(&(0xF000 | descriptors.len() as u16).to_be_bytes());
+            body.extend_from_slice(&descriptors);
+        }
+        let mut s = vec![0x02, 0x00, 0x00];
+        s.extend_from_slice(&1u16.to_be_bytes());
+        s.extend_from_slice(&body);
+        s.extend_from_slice(&[0, 0, 0, 0]);
+        let section_len = s.len() - 3;
+        s[1] = 0xB0 | ((section_len >> 8) as u8 & 0x0F);
+        s[2] = section_len as u8;
+        s
+    }
+
+    fn pes(stream_id: u8, pts: u64, payload: &[u8]) -> Vec<u8> {
+        let mut p = vec![0x00, 0x00, 0x01, stream_id];
+        p.extend_from_slice(&((payload.len() + 8) as u16).to_be_bytes());
+        p.push(0x84);
+        p.push(0x80);
+        p.push(5);
+        p.push(0x21 | (((pts >> 29) as u8) & 0x0E));
+        p.push((pts >> 22) as u8);
+        p.push(0x01 | (((pts >> 14) as u8) & 0xFE));
+        p.push((pts >> 7) as u8);
+        p.push(0x01 | (((pts << 1) as u8) & 0xFE));
+        p.extend_from_slice(payload);
+        p
+    }
+
+    /// Appends one PES as TS packets, keeping `cc` continuous across PESes on
+    /// the same PID (a restart would look like duplicate packets).
+    fn push_stream(out: &mut Vec<u8>, pid: u16, pes: &[u8], cc: &mut u8) {
+        for (i, chunk) in pes.chunks(184).enumerate() {
+            out.extend_from_slice(&ts_packet(pid, i == 0, *cc, chunk));
+            *cc = (*cc + 1) & 0x0F;
+        }
+    }
+
+    fn triplet(cc_type: u8, b1: u8, b2: u8) -> [u8; 3] {
+        [0xFC | (cc_type & 0x03), b1, b2]
+    }
+
+    /// A SEI NAL carrying A/53 cc_data triplets.
+    fn sei_nal(triplets: &[[u8; 3]]) -> Vec<u8> {
+        let mut a53 = vec![
+            0xB5,
+            0x00,
+            0x31,
+            b'G',
+            b'A',
+            b'9',
+            b'4',
+            0x03,
+            0x40 | triplets.len() as u8,
+            0xFF,
+        ];
+        for t in triplets {
+            a53.extend_from_slice(t);
+        }
+        a53.push(0xFF);
+        let mut nal = vec![0x00, 0x00, 0x00, 0x01, 0x06, 0x04, a53.len() as u8];
+        nal.extend_from_slice(&a53);
+        nal.push(0x80);
+        nal
+    }
+
+    fn caption_triplets(pairs: &[(u8, u8)]) -> Vec<[u8; 3]> {
+        pairs
+            .iter()
+            .map(|&(b1, b2)| triplet(0, cea608::with_parity(b1), cea608::with_parity(b2)))
+            .collect()
+    }
+
+    fn base_stream(with_data_pid: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&ts_packet(PAT_PID, true, 0, &psi_payload(&pat_section())));
+        out.extend_from_slice(&ts_packet(
+            PMT_PID,
+            true,
+            0,
+            &psi_payload(&pmt_section(with_data_pid)),
+        ));
+        out
+    }
+
+    fn enabled() -> CaptionOptions {
+        CaptionOptions {
+            enabled: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn end_to_end_608_pop_on_to_webvtt() {
+        let mut stream = base_stream(false);
+        let mut cc = 0u8;
+        // 1s: RCL, PAC row 15, "HI"
+        push_stream(
+            &mut stream,
+            VIDEO_PID,
+            &pes(
+                0xE0,
+                90_000,
+                &sei_nal(&caption_triplets(&[
+                    (0x14, 0x20),
+                    (0x14, 0x70),
+                    (b'H', b'I'),
+                ])),
+            ),
+            &mut cc,
+        );
+        // 2s: EOC brings it on screen.
+        push_stream(
+            &mut stream,
+            VIDEO_PID,
+            &pes(0xE0, 180_000, &sei_nal(&caption_triplets(&[(0x14, 0x2F)]))),
+            &mut cc,
+        );
+        // 3s: EDM clears it.
+        push_stream(
+            &mut stream,
+            VIDEO_PID,
+            &pes(0xE0, 270_000, &sei_nal(&caption_triplets(&[(0x14, 0x2C)]))),
+            &mut cc,
+        );
+
+        let mut extractor = CaptionExtractor::new(enabled());
+        let mut cues = Vec::new();
+        // Deliberately odd chunk boundaries to exercise TS/PES reassembly.
+        for chunk in stream.chunks(7) {
+            cues.extend(extractor.push_ts(chunk));
+        }
+        cues.extend(extractor.flush());
+        assert_eq!(cues.len(), 1, "{cues:?}");
+        assert_eq!(cues[0].text, "HI");
+        assert_eq!(cues[0].start_ticks, 90_000);
+        assert_eq!(cues[0].end_ticks, 180_000);
+        assert_eq!(
+            cues_to_webvtt(&cues),
+            "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHI\n\n"
+        );
+    }
+
+    #[test]
+    fn end_to_end_pts_wrap() {
+        let mut stream = base_stream(false);
+        let mut cc = 0u8;
+        let base = PTS_MASK - 90_000 + 1; // 2^33 - 90000
+        push_stream(
+            &mut stream,
+            VIDEO_PID,
+            &pes(
+                0xE0,
+                base,
+                &sei_nal(&caption_triplets(&[
+                    (0x14, 0x20),
+                    (0x14, 0x70),
+                    (b'H', b'I'),
+                ])),
+            ),
+            &mut cc,
+        );
+        push_stream(
+            &mut stream,
+            VIDEO_PID,
+            &pes(0xE0, 100, &sei_nal(&caption_triplets(&[(0x14, 0x2F)]))),
+            &mut cc,
+        );
+        push_stream(
+            &mut stream,
+            VIDEO_PID,
+            &pes(0xE0, 90_100, &sei_nal(&caption_triplets(&[(0x14, 0x2C)]))),
+            &mut cc,
+        );
+        let cues = extract_captions_from_ts(&stream, enabled());
+        assert_eq!(cues.len(), 1, "{cues:?}");
+        assert_eq!(cues[0].text, "HI");
+        assert_eq!(cues[0].start_ticks, 90_100);
+        assert_eq!(cues[0].end_ticks, 180_100);
+    }
+
+    #[test]
+    fn end_to_end_708_window() {
+        let mut stream = base_stream(false);
+        // DTVCC packet: service 1 block with DF0 (visible) and "HI".
+        let mut payload = vec![
+            (1 << 5) | 9,
+            0x98,
+            0x23,
+            0x00,
+            0x00,
+            0x00,
+            0x0F,
+            0x00,
+            b'H',
+            b'I',
+        ];
+        if payload.len() % 2 == 0 {
+            payload.push(0);
+        }
+        let size_code = payload.len().div_ceil(2) as u8;
+        let mut dtvcc = vec![size_code];
+        dtvcc.extend_from_slice(&payload);
+        let mut triplets = Vec::new();
+        for (n, pair) in dtvcc.chunks(2).enumerate() {
+            triplets.push(triplet(if n == 0 { 3 } else { 2 }, pair[0], pair[1]));
+        }
+        let mut cc = 0u8;
+        push_stream(
+            &mut stream,
+            VIDEO_PID,
+            &pes(0xE0, 90_000, &sei_nal(&triplets)),
+            &mut cc,
+        );
+        let cues = extract_captions_from_ts(&stream, enabled());
+        assert_eq!(cues.len(), 1, "{cues:?}");
+        assert_eq!(cues[0].text, "HI");
+        assert_eq!(cues[0].start_ticks, 0);
+    }
+
+    #[test]
+    fn end_to_end_private_data_pid_raw_608() {
+        let mut stream = base_stream(true);
+        // Raw 608 pairs on the data PID: RDC, PAC, "OK".
+        let mut raw = Vec::new();
+        for (b1, b2) in [(0x14, 0x29), (0x14, 0x70), (b'O', b'K')] {
+            raw.push(cea608::with_parity(b1));
+            raw.push(cea608::with_parity(b2));
+        }
+        push_stream(&mut stream, DATA_PID, &pes(0xBD, 90_000, &raw), &mut 0);
+        let cues = extract_captions_from_ts(&stream, enabled());
+        assert_eq!(cues.len(), 1, "{cues:?}");
+        assert_eq!(cues[0].text, "OK");
+    }
+
+    #[test]
+    fn end_to_end_private_data_pid_cc_data_triplets() {
+        let mut stream = base_stream(true);
+        // cc_data triplets (no A/53 header) on the data PID: RDC, PAC, "OK".
+        let mut raw = Vec::new();
+        for t in caption_triplets(&[(0x14, 0x29), (0x14, 0x70), (b'O', b'K')]) {
+            raw.extend_from_slice(&t);
+        }
+        push_stream(&mut stream, DATA_PID, &pes(0xBD, 90_000, &raw), &mut 0);
+        let cues = extract_captions_from_ts(&stream, enabled());
+        assert_eq!(cues.len(), 1, "{cues:?}");
+        assert_eq!(cues[0].text, "OK");
+    }
+
+    #[test]
+    fn disabled_extractor_ignores_input() {
+        let mut stream = base_stream(false);
+        push_stream(
+            &mut stream,
+            VIDEO_PID,
+            &pes(
+                0xE0,
+                90_000,
+                &sei_nal(&caption_triplets(&[(0x14, 0x29), (b'A', b' ')])),
+            ),
+            &mut 0,
+        );
+        let mut extractor = CaptionExtractor::new(CaptionOptions::default());
+        assert!(extractor.push_ts(&stream).is_empty());
+        assert!(extractor.flush().is_empty());
+    }
+
+    /// Deterministic pseudo-random bytes: arbitrary input must never panic.
+    #[test]
+    fn arbitrary_bytes_never_panic() {
+        let mut state = 0x1234_5678_9ABC_DEF0u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as u8
+        };
+        for round in 0..64 {
+            let len = (next() as usize) * 16 + 1;
+            let bytes: Vec<u8> = (0..len).map(|_| next()).collect();
+            let mut extractor = CaptionExtractor::new(enabled());
+            let mut offset = 0;
+            while offset < bytes.len() {
+                let step = ((next() as usize) % 64 + 1).min(bytes.len() - offset);
+                extractor.push_ts(&bytes[offset..offset + step]);
+                offset += step;
+            }
+            let _ = extractor.flush();
+            // Also hammer the decoders directly.
+            let mut d608 = cea608::Cea608Decoder::new();
+            let mut d708 = cea708::Cea708Decoder::new(round % 63 + 1);
+            for pair in bytes.as_chunks::<2>().0 {
+                d608.push_pair(round % 2 + 1, pair[0], pair[1]);
+                d708.push([pair[0], pair[1]], round % 3 == 0, 0);
+            }
+        }
+    }
+}
