@@ -1,0 +1,11 @@
+[package]
+name = "caption-core"
+description = "MPEG-TS / H.264 SEI CEA-608/708 closed-caption extraction"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+
+[dev-dependencies]

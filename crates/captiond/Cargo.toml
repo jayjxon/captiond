@@ -1,0 +1,10 @@
+[package]
+name = "captiond"
+description = "Sidecar serving CEA-608/708 captions as WebVTT and HLS subtitle renditions for IPTV streams"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+caption-core.workspace = true
