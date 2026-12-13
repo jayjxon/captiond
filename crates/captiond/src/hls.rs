@@ -3,19 +3,26 @@
 //! Dispatcharr's HLS is a per-client session: its playlist redirects to a
 //! tokenised proxy URL and the segments live under that token. The proxy
 //! fetches the media playlist once per short TTL, rewrites segment URIs to
-//! `/hls/{channel}/seg/{seq}.ts`, and streams segments on demand. Nothing is
-//! cached beyond the current playlist window.
+//! `/hls/{channel}/seg/{seq}.ts`, and streams segments on demand.
+//!
+//! Refreshes are single-flight per channel, and published segments (which are
+//! immutable) go through a small bounded cache that also coalesces concurrent
+//! requests for the same segment.
 
 use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex},
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
 
+use bytes::Bytes;
+use futures::StreamExt;
+use tokio::sync::{Mutex as AsyncMutex, OnceCell};
 use url::Url;
 
 use crate::{
     config::Config,
+    lock,
     upstream::{UpstreamClient, UpstreamError, parse_media_playlist},
 };
 
@@ -23,6 +30,10 @@ use crate::{
 const PLAYLIST_TTL: Duration = Duration::from_secs(2);
 /// Channels whose playlist is cached at once.
 const MAX_CACHED_CHANNELS: usize = 128;
+/// Segments kept in the shared cache (each is a few MiB at most).
+const MAX_SEGMENT_ENTRIES: usize = 6;
+/// Hard cap for one buffered segment.
+const MAX_SEGMENT_BYTES: usize = 16 * 1024 * 1024;
 
 struct CachedPlaylist {
     fetched: Instant,
@@ -30,11 +41,39 @@ struct CachedPlaylist {
     playlist: String,
 }
 
-/// Caches rewritten media playlists and segment URLs per channel.
+/// Why a segment could not be fetched, in a form all waiters can share.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SegmentError {
+    NotFound,
+    Upstream,
+}
+
+impl From<&UpstreamError> for SegmentError {
+    fn from(error: &UpstreamError) -> Self {
+        match error {
+            UpstreamError::NotFound => Self::NotFound,
+            _ => Self::Upstream,
+        }
+    }
+}
+
+/// A segment fetch shared by every concurrent requester.
+type SegmentCell = Arc<OnceCell<Result<Bytes, SegmentError>>>;
+
+#[derive(Default)]
+struct SegmentState {
+    entries: HashMap<(u32, u64), SegmentCell>,
+    order: VecDeque<(u32, u64)>,
+}
+
+/// Caches rewritten media playlists and segments per channel.
 pub struct HlsProxy {
     config: Arc<Config>,
     upstream: UpstreamClient,
     cached: Mutex<HashMap<u32, CachedPlaylist>>,
+    /// One async gate per channel, so concurrent misses fetch once.
+    refreshing: Mutex<HashMap<u32, Weak<AsyncMutex<()>>>>,
+    segments: Mutex<SegmentState>,
 }
 
 impl HlsProxy {
@@ -43,6 +82,8 @@ impl HlsProxy {
             config,
             upstream,
             cached: Mutex::new(HashMap::new()),
+            refreshing: Mutex::new(HashMap::new()),
+            segments: Mutex::new(SegmentState::default()),
         }
     }
 
@@ -55,39 +96,119 @@ impl HlsProxy {
     }
 
     /// The upstream URL for one segment sequence number.
+    ///
+    /// A missing sequence number with a fresh playlist is not a reason to hit
+    /// the upstream again: the player is behind the window or retrying.
     pub async fn segment_url(
         &self,
         channel_id: u32,
         seq: u64,
     ) -> Result<Option<String>, UpstreamError> {
-        if let Some(url) = self.lookup(channel_id, seq, false) {
-            return Ok(Some(url));
+        {
+            let cached = lock(&self.cached);
+            if let Some(entry) = cached
+                .get(&channel_id)
+                .filter(|entry| entry.fetched.elapsed() < PLAYLIST_TTL)
+            {
+                return Ok(entry.segments.get(&seq).cloned());
+            }
         }
         self.refresh(channel_id).await?;
-        Ok(self.lookup(channel_id, seq, true))
+        let cached = lock(&self.cached);
+        Ok(cached
+            .get(&channel_id)
+            .and_then(|entry| entry.segments.get(&seq).cloned()))
+    }
+
+    /// Fetches (or reuses) one immutable video segment.
+    pub async fn segment(&self, channel_id: u32, seq: u64) -> Result<Option<Bytes>, SegmentError> {
+        let Some(url) = self
+            .segment_url(channel_id, seq)
+            .await
+            .map_err(|_| SegmentError::Upstream)?
+        else {
+            return Ok(None);
+        };
+        let key = (channel_id, seq);
+        let cell = {
+            let mut state = lock(&self.segments);
+            if let Some(cell) = state.entries.get(&key) {
+                cell.clone()
+            } else {
+                while state.entries.len() >= MAX_SEGMENT_ENTRIES {
+                    let Some(oldest) = state.order.pop_front() else {
+                        break;
+                    };
+                    state.entries.remove(&oldest);
+                }
+                let cell = Arc::new(OnceCell::new());
+                state.entries.insert(key, cell.clone());
+                state.order.push_back(key);
+                cell
+            }
+        };
+        let result = cell
+            .get_or_init(|| async {
+                match self.fetch_segment(&url).await {
+                    Ok(bytes) => Ok(bytes),
+                    Err(error) => Err(SegmentError::from(&error)),
+                }
+            })
+            .await;
+        match result {
+            Ok(bytes) => Ok(Some(bytes.clone())),
+            Err(error) => {
+                // Never remember a failure: the next request retries.
+                let mut state = lock(&self.segments);
+                if state
+                    .entries
+                    .get(&key)
+                    .is_some_and(|entry| Arc::ptr_eq(entry, &cell))
+                {
+                    state.entries.remove(&key);
+                    state.order.retain(|queued| *queued != key);
+                }
+                Err(*error)
+            }
+        }
     }
 
     fn fresh_playlist(&self, channel_id: u32) -> Option<String> {
-        let cached = self.cached.lock().expect("hls cache lock");
+        let cached = lock(&self.cached);
         let entry = cached.get(&channel_id)?;
         (entry.fetched.elapsed() < PLAYLIST_TTL).then(|| entry.playlist.clone())
     }
 
-    fn lookup(&self, channel_id: u32, seq: u64, allow_stale: bool) -> Option<String> {
-        let cached = self.cached.lock().expect("hls cache lock");
-        let entry = cached.get(&channel_id)?;
-        if !allow_stale && entry.fetched.elapsed() >= PLAYLIST_TTL {
-            return None;
+    fn gate(&self, channel_id: u32) -> Arc<AsyncMutex<()>> {
+        let mut gates = lock(&self.refreshing);
+        if let Some(gate) = gates.get(&channel_id).and_then(Weak::upgrade) {
+            return gate;
         }
-        entry.segments.get(&seq).cloned()
+        gates.retain(|_, weak| weak.strong_count() > 0);
+        let gate = Arc::new(AsyncMutex::new(()));
+        gates.insert(channel_id, Arc::downgrade(&gate));
+        gate
     }
 
     async fn refresh(&self, channel_id: u32) -> Result<String, UpstreamError> {
+        let gate = self.gate(channel_id);
+        let _guard = gate.lock().await;
+        // Somebody may have refreshed while we waited for the gate.
+        if let Some(playlist) = self.fresh_playlist(channel_id) {
+            return Ok(playlist);
+        }
         let (text, base) = self.upstream.fetch_hls_playlist_raw(channel_id).await?;
         let (playlist, segments) = rewrite_media_playlist(&text, &base)?;
-        let mut cached = self.cached.lock().expect("hls cache lock");
+        let mut cached = lock(&self.cached);
         if cached.len() >= MAX_CACHED_CHANNELS && !cached.contains_key(&channel_id) {
-            cached.clear();
+            // Evict one entry instead of wiping the cache (and stampeding).
+            let oldest = cached
+                .iter()
+                .min_by_key(|(_, entry)| entry.fetched)
+                .map(|(id, _)| *id);
+            if let Some(oldest) = oldest {
+                cached.remove(&oldest);
+            }
         }
         cached.insert(
             channel_id,
@@ -98,6 +219,25 @@ impl HlsProxy {
             },
         );
         Ok(playlist)
+    }
+
+    async fn fetch_segment(&self, url: &str) -> Result<Bytes, UpstreamError> {
+        let response = self.upstream.open_url(url).await?;
+        let read = async {
+            let mut body = Vec::new();
+            let mut stream = response.bytes_stream();
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk.map_err(|_| UpstreamError::Network("stream error"))?;
+                if body.len() + chunk.len() > MAX_SEGMENT_BYTES {
+                    return Err(UpstreamError::Invalid("segment too large".into()));
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(Bytes::from(body))
+        };
+        tokio::time::timeout(Duration::from_secs(self.config.request_timeout_secs), read)
+            .await
+            .map_err(|_| UpstreamError::Network("timeout"))?
     }
 }
 
@@ -188,5 +328,21 @@ mod tests {
         assert!(master.contains("TYPE=SUBTITLES"));
         assert!(master.contains("URI=\"subs.m3u8\""));
         assert!(master.contains("video.m3u8"));
+    }
+
+    #[test]
+    fn segment_errors_are_classified() {
+        assert_eq!(
+            SegmentError::from(&UpstreamError::NotFound),
+            SegmentError::NotFound
+        );
+        assert_eq!(
+            SegmentError::from(&UpstreamError::Status(500)),
+            SegmentError::Upstream
+        );
+        assert_eq!(
+            SegmentError::from(&UpstreamError::StreamLimit),
+            SegmentError::Upstream
+        );
     }
 }

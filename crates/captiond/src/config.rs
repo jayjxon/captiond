@@ -70,7 +70,7 @@ impl UpstreamFormat {
 }
 
 /// A fully parsed configuration.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Config {
     pub listen: SocketAddr,
     pub dispatcharr_url: String,
@@ -90,6 +90,39 @@ pub struct Config {
     pub linger_secs: u64,
     pub upstream_max_failures: u32,
     pub request_timeout_secs: u64,
+    /// Optional shared secret required as `?token=` under `/vtt/` and `/hls/`.
+    pub token: String,
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("listen", &self.listen)
+            .field("dispatcharr_url", &self.dispatcharr_url)
+            .field("dispatcharr_user", &"<redacted>")
+            .field("dispatcharr_password", &"<redacted>")
+            .field("upstream_format", &self.upstream_format)
+            .field("live_path_template", &self.live_path_template)
+            .field("hls_path_template", &self.hls_path_template)
+            .field("channel_refresh_secs", &self.channel_refresh_secs)
+            .field("caption_608_channel", &self.caption_608_channel)
+            .field("caption_708_service", &self.caption_708_service)
+            .field("segment_secs", &self.segment_secs)
+            .field("hls_window", &self.hls_window)
+            .field("vtt_max_cues", &self.vtt_max_cues)
+            .field("linger_secs", &self.linger_secs)
+            .field("upstream_max_failures", &self.upstream_max_failures)
+            .field("request_timeout_secs", &self.request_timeout_secs)
+            .field(
+                "token",
+                &if self.token.is_empty() {
+                    "<empty>"
+                } else {
+                    "<redacted>"
+                },
+            )
+            .finish()
+    }
 }
 
 /// Configuration problems, all reported without any secret value.
@@ -115,8 +148,9 @@ impl Config {
 
     /// Parses configuration from an arbitrary key lookup (tests use a map).
     pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
+        let raw = |key: &str| lookup(key).filter(|value| !value.is_empty());
         let get = |key: &str| {
-            lookup(key)
+            raw(key)
                 .map(|value| value.trim().to_string())
                 .filter(|value| !value.is_empty())
         };
@@ -156,11 +190,12 @@ impl Config {
             });
         }
 
-        let dispatcharr_user = get("DISPATCHARR_USER")
-            .or_else(|| get("REMUX_XC_USER"))
+        // Credentials are taken verbatim: leading/trailing spaces may be real.
+        let dispatcharr_user = raw("DISPATCHARR_USER")
+            .or_else(|| raw("REMUX_XC_USER"))
             .ok_or(ConfigError::MissingCredentials)?;
-        let dispatcharr_password = get("DISPATCHARR_PASSWORD")
-            .or_else(|| get("REMUX_XC_PASSWORD"))
+        let dispatcharr_password = raw("DISPATCHARR_PASSWORD")
+            .or_else(|| raw("REMUX_XC_PASSWORD"))
             .ok_or(ConfigError::MissingCredentials)?;
 
         let upstream_format = match get("CAPTIOND_UPSTREAM_FORMAT") {
@@ -274,6 +309,7 @@ impl Config {
             DEFAULT_REQUEST_TIMEOUT_SECS,
         )?
         .max(1);
+        let token = get("CAPTIOND_TOKEN").unwrap_or_default();
 
         Ok(Self {
             listen,
@@ -292,17 +328,19 @@ impl Config {
             linger_secs,
             upstream_max_failures: upstream_max_failures as u32,
             request_timeout_secs,
+            token,
         })
     }
 
     fn expand(&self, template: &str, channel_id: u32) -> String {
+        // `{password}` must be expanded before `{pass}`, which prefixes it.
         template
-            .replace("{user}", &urlencoding::encode(&self.dispatcharr_user))
-            .replace("{pass}", &urlencoding::encode(&self.dispatcharr_password))
             .replace(
                 "{password}",
                 &urlencoding::encode(&self.dispatcharr_password),
             )
+            .replace("{pass}", &urlencoding::encode(&self.dispatcharr_password))
+            .replace("{user}", &urlencoding::encode(&self.dispatcharr_user))
             .replace("{channel_id}", &channel_id.to_string())
             .replace("{id}", &channel_id.to_string())
     }
@@ -346,9 +384,16 @@ impl Config {
 
     /// A channel URL safe to put in a log line: credentials are elided.
     pub fn redacted_url(&self, url: &str) -> String {
-        let mut out = url.replace(&self.dispatcharr_user, "<user>");
-        if !self.dispatcharr_password.is_empty() {
-            out = out.replace(&self.dispatcharr_password, "<pass>");
+        let mut out = url.to_string();
+        for secret in [&self.dispatcharr_user, &self.dispatcharr_password] {
+            if secret.is_empty() {
+                continue;
+            }
+            out = out.replace(secret.as_str(), "<redacted>");
+            let encoded = urlencoding::encode(secret);
+            if encoded != secret.as_str() {
+                out = out.replace(encoded.as_ref(), "<redacted>");
+            }
         }
         out
     }
@@ -513,6 +558,58 @@ mod tests {
             config.hls_url(7),
             "http://dispatcharr:9191/xtream/alice/secret/7/hls.m3u8"
         );
+    }
+
+    #[test]
+    fn password_placeholder_is_not_corrupted_by_pass() {
+        let config = config_from(&[
+            ("DISPATCHARR_USER", "alice"),
+            ("DISPATCHARR_PASSWORD", "secret"),
+            (
+                "CAPTIOND_LIVE_PATH_TEMPLATE",
+                "/live/{user}/{password}/{channel_id}.ts",
+            ),
+        ])
+        .unwrap();
+        assert_eq!(
+            config.live_url(3),
+            "http://dispatcharr:9191/live/alice/secret/3.ts"
+        );
+    }
+
+    #[test]
+    fn token_is_optional_and_parsed() {
+        let config = config_from(&creds()).unwrap();
+        assert!(config.token.is_empty());
+        let mut pairs = creds();
+        pairs.push(("CAPTIOND_TOKEN", "s3cret"));
+        assert_eq!(config_from(&pairs).unwrap().token, "s3cret");
+    }
+
+    #[test]
+    fn debug_redacts_secrets() {
+        let config = config_from(&[
+            ("DISPATCHARR_USER", "alice"),
+            ("DISPATCHARR_PASSWORD", "hunter2"),
+            ("CAPTIOND_TOKEN", "tok-123"),
+        ])
+        .unwrap();
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("hunter2"), "{debug}");
+        assert!(!debug.contains("alice"), "{debug}");
+        assert!(!debug.contains("tok-123"), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+    }
+
+    #[test]
+    fn credentials_are_not_trimmed() {
+        let config = config_from(&[
+            ("DISPATCHARR_USER", " alice "),
+            ("DISPATCHARR_PASSWORD", " pw "),
+        ])
+        .unwrap();
+        assert_eq!(config.dispatcharr_user, " alice ");
+        assert_eq!(config.dispatcharr_password, " pw ");
     }
 
     #[test]

@@ -3,12 +3,17 @@
 //! The extractor emits cues when a caption *ends*, so the segmenter runs on a
 //! fixed clock (the PTS-derived stream clock) rather than on cue arrival:
 //! segments are cut every `CAPTIOND_SEGMENT_SECS`, cues are clipped to segment
-//! boundaries, and sequence numbers come from the clock index so they are
-//! monotonic for the life of a session.
+//! boundaries, and sequence numbers stay contiguous for the life of a
+//! session.
 //!
 //! A segment is only published once it is `LAG_SEGMENTS` behind the clock, so
 //! a cue that started in it but closed later can still be added. Segments are
 //! kept in a bounded ring (`CAPTIOND_HLS_WINDOW`).
+//!
+//! Large forward jumps in the stream clock (a PTS discontinuity after an
+//! encoder restart) are treated as a gap: the intervening empty segments are
+//! skipped and the sequence numbering closes the gap, instead of emitting
+//! thousands of segments and jumping `EXT-X-MEDIA-SEQUENCE`.
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -22,6 +27,8 @@ const LAG_SEGMENTS: i64 = 2;
 const MAX_CUES_PER_SEGMENT: usize = 64;
 /// A cue longer than this is clamped; it is a decoder glitch, not a caption.
 const MAX_CUE_TICKS: i64 = 60 * TICKS_PER_SECOND;
+/// A forward jump larger than this is a discontinuity, not stream progress.
+const MAX_FORWARD_GAP_TICKS: i64 = 60 * TICKS_PER_SECOND;
 
 /// Formats one cue as a WebVTT block (the same timestamp rules as caption-core).
 pub fn cue_block(cue: &CaptionCue) -> String {
@@ -37,7 +44,11 @@ pub fn cue_block(cue: &CaptionCue) -> String {
 }
 
 fn format_vtt_timestamp(ticks: i64) -> String {
-    let total_ms = (ticks.max(0) * 1000 + TICKS_PER_SECOND / 2) / TICKS_PER_SECOND;
+    let total_ms = ticks
+        .max(0)
+        .saturating_mul(1000)
+        .saturating_add(TICKS_PER_SECOND / 2)
+        / TICKS_PER_SECOND;
     let ms = total_ms % 1000;
     let total_s = total_ms / 1000;
     format!(
@@ -48,14 +59,19 @@ fn format_vtt_timestamp(ticks: i64) -> String {
     )
 }
 
+/// An empty playlist, served before a session has produced anything.
+pub fn empty_playlist(target_duration: u64) -> String {
+    format!(
+        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:{target_duration}\n#EXT-X-MEDIA-SEQUENCE:0\n"
+    )
+}
+
 /// One cue clipped to a segment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CuePiece {
     pub start_ticks: i64,
     pub end_ticks: i64,
     pub text: String,
-    /// MPEG-TS PTS (90 kHz) corresponding to `start_ticks`, when known.
-    pub mpegts_pts: Option<u64>,
 }
 
 /// One finished subtitle segment.
@@ -64,6 +80,8 @@ pub struct SubtitleSegment {
     pub seq: u64,
     pub start_ticks: i64,
     pub end_ticks: i64,
+    /// MPEG-TS PTS (90 kHz) of the segment start, when known.
+    pub start_pts: Option<u64>,
     pub cues: Vec<CuePiece>,
 }
 
@@ -74,40 +92,35 @@ impl SubtitleSegment {
 
     /// Renders the segment as WebVTT.
     ///
-    /// The `X-TIMESTAMP-MAP` is anchored on the PTS of the first cue in the
-    /// segment and cue timestamps are made relative to that anchor, which is
-    /// what lets a player line the rendition up with the video timeline.
+    /// `X-TIMESTAMP-MAP` is always present and anchored on the segment start:
+    /// `LOCAL` is the segment's timestamp on the caption timeline and `MPEGTS`
+    /// is the matching MPEG-TS PTS, so cue timestamps stay on one continuous
+    /// timeline while players align the rendition with the video.
     pub fn to_webvtt(&self) -> String {
-        let anchor = self
-            .cues
-            .first()
-            .and_then(|cue| cue.mpegts_pts.map(|pts| (pts, cue.start_ticks)));
-        let mut out = String::from("WEBVTT\n");
-        if let Some((pts, _)) = anchor {
-            out.push_str(&format!(
-                "X-TIMESTAMP-MAP=MPEGTS:{pts},LOCAL:00:00:00.000\n"
-            ));
-        }
-        out.push('\n');
+        let mpegts = self.start_pts.unwrap_or(0);
+        let mut out = format!(
+            "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:{mpegts},LOCAL:{}\n\n",
+            format_vtt_timestamp(self.start_ticks)
+        );
         for cue in &self.cues {
             if cue.end_ticks <= cue.start_ticks || cue.text.is_empty() {
                 continue;
             }
-            let (start, end) = match anchor {
-                Some((_, anchor_ticks)) => {
-                    (cue.start_ticks - anchor_ticks, cue.end_ticks - anchor_ticks)
-                }
-                None => (cue.start_ticks, cue.end_ticks),
-            };
             out.push_str(&format!(
                 "{} --> {}\n{}\n\n",
-                format_vtt_timestamp(start),
-                format_vtt_timestamp(end),
+                format_vtt_timestamp(cue.start_ticks),
+                format_vtt_timestamp(cue.end_ticks),
                 cue.text
             ));
         }
         out
     }
+}
+
+#[derive(Default, Debug)]
+struct OpenSegment {
+    cues: Vec<CuePiece>,
+    start_pts: Option<u64>,
 }
 
 /// Cuts a cue stream into fixed-length subtitle segments.
@@ -117,7 +130,10 @@ pub struct Segmenter {
     window: usize,
     next_index: i64,
     latest_ticks: i64,
-    open: BTreeMap<i64, Vec<CuePiece>>,
+    /// Segments skipped after forward discontinuities, so sequence numbers
+    /// stay contiguous.
+    dropped: u64,
+    open: BTreeMap<i64, OpenSegment>,
     finalized: VecDeque<SubtitleSegment>,
     max_open: usize,
 }
@@ -131,6 +147,7 @@ impl Segmenter {
             window,
             next_index: 0,
             latest_ticks: 0,
+            dropped: 0,
             open: BTreeMap::new(),
             finalized: VecDeque::new(),
             max_open: window + LAG_SEGMENTS as usize + 4,
@@ -166,38 +183,46 @@ impl Segmenter {
     /// the cue's end. `anchor` maps an extractor tick to the MPEG-TS PTS.
     pub fn push_cue(&mut self, cue: &CaptionCue, anchor: impl Fn(i64) -> Option<u64>) {
         let start = cue.start_ticks.max(0);
-        let end = cue.end_ticks.min(start + MAX_CUE_TICKS).max(start + 1);
-        let mut index = start / self.seg_ticks;
+        let end = cue
+            .end_ticks
+            .min(start.saturating_add(MAX_CUE_TICKS))
+            .max(start.saturating_add(1));
+        self.skip_forward_gap(start);
+        // Published segments can no longer accept cues; skip straight past them.
+        let mut index = (start / self.seg_ticks).max(self.next_index);
         loop {
-            let seg_start = index * self.seg_ticks;
+            let seg_start = index.saturating_mul(self.seg_ticks);
             if seg_start >= end {
                 break;
             }
             let piece_start = start.max(seg_start);
-            let piece_end = end.min(seg_start + self.seg_ticks);
+            let piece_end = end.min(seg_start.saturating_add(self.seg_ticks));
             if index >= self.next_index && piece_end > piece_start {
-                let pieces = self.open.entry(index).or_default();
-                if pieces.len() < MAX_CUES_PER_SEGMENT {
-                    pieces.push(CuePiece {
+                let entry = self.open.entry(index).or_insert_with(|| OpenSegment {
+                    cues: Vec::new(),
+                    start_pts: anchor(seg_start),
+                });
+                if entry.cues.len() < MAX_CUES_PER_SEGMENT {
+                    entry.cues.push(CuePiece {
                         start_ticks: piece_start,
                         end_ticks: piece_end,
                         text: cue.text.clone(),
-                        mpegts_pts: anchor(piece_start),
                     });
                 }
             }
-            index += 1;
+            index = index.saturating_add(1);
         }
-        self.advance(end);
+        self.advance(end, anchor);
     }
 
     /// Advances the stream clock, publishing segments that are far enough
     /// behind it.
-    pub fn advance(&mut self, now_ticks: i64) {
+    pub fn advance(&mut self, now_ticks: i64, anchor: impl Fn(i64) -> Option<u64>) {
+        self.skip_forward_gap(now_ticks);
         self.latest_ticks = self.latest_ticks.max(now_ticks);
         let last_ready = self.latest_ticks / self.seg_ticks - LAG_SEGMENTS - 1;
         while self.next_index <= last_ready {
-            self.finalize(self.next_index);
+            self.finalize(self.next_index, &anchor);
             self.next_index += 1;
         }
         while self.open.len() > self.max_open {
@@ -229,18 +254,38 @@ impl Segmenter {
         out
     }
 
-    fn finalize(&mut self, index: i64) {
-        let mut cues = self.open.remove(&index).unwrap_or_default();
-        cues.sort_by(|a, b| {
+    fn seq_for(&self, index: i64) -> u64 {
+        (index.max(0) as u64).saturating_sub(self.dropped)
+    }
+
+    fn skip_forward_gap(&mut self, ticks: i64) {
+        if ticks <= self.latest_ticks.saturating_add(MAX_FORWARD_GAP_TICKS) {
+            return;
+        }
+        let target = ticks / self.seg_ticks - LAG_SEGMENTS - 1;
+        if target > self.next_index {
+            self.dropped = self
+                .dropped
+                .saturating_add((target - self.next_index) as u64);
+            self.next_index = target;
+            self.open.clear();
+        }
+    }
+
+    fn finalize(&mut self, index: i64, anchor: &impl Fn(i64) -> Option<u64>) {
+        let mut open = self.open.remove(&index).unwrap_or_default();
+        open.cues.sort_by(|a, b| {
             a.start_ticks
                 .cmp(&b.start_ticks)
                 .then_with(|| a.text.cmp(&b.text))
         });
+        let start_ticks = index.saturating_mul(self.seg_ticks);
         let segment = SubtitleSegment {
-            seq: index.max(0) as u64,
-            start_ticks: index * self.seg_ticks,
-            end_ticks: (index + 1) * self.seg_ticks,
-            cues,
+            seq: self.seq_for(index),
+            start_ticks,
+            end_ticks: start_ticks.saturating_add(self.seg_ticks),
+            start_pts: open.start_pts.or_else(|| anchor(start_ticks)),
+            cues: open.cues,
         };
         self.finalized.push_back(segment);
         while self.finalized.len() > self.window {
@@ -265,16 +310,19 @@ mod tests {
         value * TICKS_PER_SECOND
     }
 
+    fn no_anchor(_: i64) -> Option<u64> {
+        None
+    }
+
     #[test]
     fn cues_are_clipped_to_segments() {
         let mut segmenter = Segmenter::new(4, 10);
         segmenter.push_cue(&cue(secs(10), secs(14), "HELLO"), |ticks| {
             Some(ticks as u64)
         });
-        segmenter.advance(secs(30));
-        let segments: Vec<_> = segmenter.segments().cloned().collect();
-        let with_text: Vec<_> = segments
-            .iter()
+        segmenter.advance(secs(30), no_anchor);
+        let with_text: Vec<_> = segmenter
+            .segments()
             .filter(|segment| !segment.cues.is_empty())
             .collect();
         assert_eq!(with_text.len(), 2);
@@ -299,7 +347,7 @@ mod tests {
     #[test]
     fn segments_advance_even_without_cues_and_the_window_is_bounded() {
         let mut segmenter = Segmenter::new(4, 3);
-        segmenter.advance(secs(60));
+        segmenter.advance(secs(60), no_anchor);
         let seqs: Vec<_> = segmenter.segments().map(|segment| segment.seq).collect();
         assert_eq!(seqs, vec![10, 11, 12]);
         assert_eq!(segmenter.first_seq(), Some(10));
@@ -308,17 +356,17 @@ mod tests {
     #[test]
     fn playlist_media_sequence_advances() {
         let mut segmenter = Segmenter::new(4, 3);
-        segmenter.advance(secs(12));
+        segmenter.advance(secs(12), no_anchor);
         let first = segmenter.playlist();
         assert!(first.contains("#EXT-X-MEDIA-SEQUENCE:0"));
-        segmenter.advance(secs(40));
+        segmenter.advance(secs(40), no_anchor);
         let later = segmenter.playlist();
         assert!(later.contains("#EXT-X-MEDIA-SEQUENCE:5"), "{later}");
         assert!(later.contains("#EXT-X-TARGETDURATION:4"));
     }
 
     #[test]
-    fn webvtt_is_anchored_on_the_first_cue_pts() {
+    fn webvtt_is_anchored_on_the_segment_start() {
         let mut segmenter = Segmenter::new(4, 10);
         segmenter.push_cue(&cue(secs(8), secs(9), "ONE"), |ticks| {
             Some(900_000 + ticks as u64)
@@ -326,21 +374,35 @@ mod tests {
         segmenter.push_cue(&cue(secs(9), secs(10), "TWO"), |ticks| {
             Some(900_000 + ticks as u64)
         });
-        segmenter.advance(secs(20));
+        segmenter.advance(secs(20), |ticks| Some(900_000 + ticks as u64));
         let segment = segmenter.segment(2).unwrap();
         let vtt = segment.to_webvtt();
         assert!(
-            vtt.starts_with("WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:1620000,LOCAL:00:00:00.000\n"),
+            vtt.starts_with("WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:1620000,LOCAL:00:00:08.000\n"),
             "{vtt}"
         );
-        assert!(vtt.contains("00:00:00.000 --> 00:00:01.000\nONE"), "{vtt}");
-        assert!(vtt.contains("00:00:01.000 --> 00:00:02.000\nTWO"), "{vtt}");
+        assert!(vtt.contains("00:00:08.000 --> 00:00:09.000\nONE"), "{vtt}");
+        assert!(vtt.contains("00:00:09.000 --> 00:00:10.000\nTWO"), "{vtt}");
+    }
+
+    #[test]
+    fn empty_segments_still_carry_a_timestamp_map() {
+        let mut segmenter = Segmenter::new(4, 10);
+        segmenter.advance(secs(12), |ticks| Some(90_000 + ticks as u64));
+        let segment = segmenter.segment(0).unwrap();
+        assert!(segment.cues.is_empty());
+        assert_eq!(segment.start_pts, Some(90_000));
+        assert!(
+            segment
+                .to_webvtt()
+                .contains("X-TIMESTAMP-MAP=MPEGTS:90000,LOCAL:00:00:00.000")
+        );
     }
 
     #[test]
     fn late_cues_for_published_segments_are_dropped() {
         let mut segmenter = Segmenter::new(4, 10);
-        segmenter.advance(secs(40));
+        segmenter.advance(secs(40), no_anchor);
         let before = segmenter.segment(0).unwrap().cues.len();
         segmenter.push_cue(&cue(secs(1), secs(2), "LATE"), |_| Some(0));
         assert_eq!(segmenter.segment(0).unwrap().cues.len(), before);
@@ -350,7 +412,28 @@ mod tests {
     fn long_cues_are_clamped() {
         let mut segmenter = Segmenter::new(4, 10);
         segmenter.push_cue(&cue(0, secs(10_000), "STUCK"), |_| Some(0));
-        segmenter.advance(secs(100));
+        segmenter.advance(secs(100), no_anchor);
         assert!(segmenter.open.len() <= segmenter.max_open);
+    }
+
+    #[test]
+    fn forward_jumps_keep_sequence_numbers_contiguous() {
+        let mut segmenter = Segmenter::new(4, 10);
+        segmenter.advance(secs(40), no_anchor);
+        let last_seq = segmenter.segments().last().unwrap().seq;
+        // 26 hours later the encoder restarts and the PTS jumps forward.
+        segmenter.advance(secs(26 * 3600), no_anchor);
+        segmenter.advance(secs(26 * 3600 + 40), no_anchor);
+        let seqs: Vec<_> = segmenter.segments().map(|segment| segment.seq).collect();
+        // The gap is closed: the sequence continues right after the last
+        // published segment instead of jumping 26 hours ahead.
+        assert!(seqs.first() > Some(&last_seq), "{seqs:?}");
+        assert!(seqs.last().unwrap() - last_seq <= 20, "{seqs:?}");
+        // Contiguous, and only the window is kept.
+        assert!(
+            seqs.windows(2).all(|pair| pair[1] == pair[0] + 1),
+            "{seqs:?}"
+        );
+        assert_eq!(seqs.len(), 10);
     }
 }

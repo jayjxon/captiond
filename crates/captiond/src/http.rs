@@ -5,14 +5,14 @@ use std::{convert::Infallible, sync::Arc};
 use axum::{
     Json, Router,
     body::Body,
-    extract::{Path, Query, State},
+    extract::{Path, Query, Request, State},
     http::{StatusCode, header},
-    response::Response,
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::get,
 };
 use bytes::Bytes;
 use caption_core::CaptionOptions;
-use futures::StreamExt;
 use serde::Deserialize;
 use tokio::sync::broadcast;
 
@@ -20,8 +20,8 @@ use crate::{
     channels::{Channel, ChannelInfo, ChannelRegistry},
     config::Config,
     error::ApiError,
-    hls::{HlsProxy, master_playlist},
-    segmenter::cue_block,
+    hls::{HlsProxy, SegmentError, master_playlist},
+    segmenter::{cue_block, empty_playlist},
     session::{SessionManager, Subscriber},
     upstream::UpstreamClient,
 };
@@ -59,16 +59,61 @@ impl AppState {
 
 /// Builds the router.
 pub fn router(state: AppState) -> Router {
+    let token_state = state.clone();
     Router::new()
         .route("/health", get(health))
         .route("/channels", get(channels))
-        .route("/vtt/{file}", get(vtt))
-        .route("/hls/{channel}/master.m3u8", get(master))
-        .route("/hls/{channel}/subs.m3u8", get(subs_playlist))
-        .route("/hls/{channel}/subs/{file}", get(subs_segment))
-        .route("/hls/{channel}/video.m3u8", get(video_playlist))
-        .route("/hls/{channel}/seg/{file}", get(video_segment))
+        .route("/vtt/{file}", get(vtt).head(vtt_head))
+        .route("/hls/{channel}/master.m3u8", get(master).head(channel_head))
+        .route(
+            "/hls/{channel}/subs.m3u8",
+            get(subs_playlist).head(channel_head),
+        )
+        .route(
+            "/hls/{channel}/subs/{file}",
+            get(subs_segment).head(subs_segment_head),
+        )
+        .route(
+            "/hls/{channel}/video.m3u8",
+            get(video_playlist).head(channel_head),
+        )
+        .route(
+            "/hls/{channel}/seg/{file}",
+            get(video_segment).head(video_segment_head),
+        )
         .with_state(state)
+        .layer(middleware::from_fn_with_state(token_state, require_token))
+}
+
+/// Constant-time byte comparison for the shared token.
+fn constant_time_eq(presented: &[u8], expected: &[u8]) -> bool {
+    if presented.len() != expected.len() {
+        return false;
+    }
+    let mut difference = 0u8;
+    for (a, b) in presented.iter().zip(expected) {
+        difference |= a ^ b;
+    }
+    difference == 0
+}
+
+/// Requires `?token=` on `/vtt/` and `/hls/` when `CAPTIOND_TOKEN` is set.
+async fn require_token(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    let path = request.uri().path();
+    let protected = path.starts_with("/vtt/") || path.starts_with("/hls/");
+    let expected = state.config.token.as_bytes();
+    if !protected || expected.is_empty() {
+        return next.run(request).await;
+    }
+    let presented = request.uri().query().and_then(|query| {
+        url::form_urlencoded::parse(query.as_bytes())
+            .find(|(key, _)| key == "token")
+            .map(|(_, value)| value.into_owned())
+    });
+    match presented {
+        Some(token) if constant_time_eq(token.as_bytes(), expected) => next.run(request).await,
+        _ => (StatusCode::UNAUTHORIZED, "missing or invalid token\n").into_response(),
+    }
 }
 
 async fn health() -> &'static str {
@@ -178,13 +223,23 @@ fn options_for(state: &AppState, query: &VttQuery) -> Result<CaptionOptions, Api
     Ok(options)
 }
 
+/// Resolves a channel and validates the query, without touching the upstream.
+async fn channel_and_options(
+    state: &AppState,
+    channel: &str,
+    query: &VttQuery,
+) -> Result<(Channel, CaptionOptions), ApiError> {
+    let options = options_for(state, query)?;
+    let channel = resolve(state, channel).await?;
+    Ok((channel, options))
+}
+
 async fn acquire_for(
     state: &AppState,
     channel: &str,
     query: &VttQuery,
 ) -> Result<Subscriber, ApiError> {
-    let channel = resolve(state, channel).await?;
-    let options = options_for(state, query)?;
+    let (channel, options) = channel_and_options(state, channel, query).await?;
     acquire(state, &channel, options).await
 }
 
@@ -196,6 +251,17 @@ async fn vtt(
     let name = file.strip_suffix(".vtt").unwrap_or(&file);
     let subscriber = acquire_for(&state, name, &query).await?;
     Ok(vtt_response(vtt_stream(subscriber)))
+}
+
+/// HEAD on `/vtt/` only validates: no session, no upstream.
+async fn vtt_head(
+    State(state): State<AppState>,
+    Path(file): Path<String>,
+    Query(query): Query<VttQuery>,
+) -> Result<StatusCode, ApiError> {
+    let name = file.strip_suffix(".vtt").unwrap_or(&file);
+    channel_and_options(&state, name, &query).await?;
+    Ok(StatusCode::OK)
 }
 
 /// Live WebVTT: header, recent history, then cues as they are emitted.
@@ -212,6 +278,11 @@ fn vtt_stream(
             if !block.is_empty() {
                 yield Ok(Bytes::from(block));
             }
+        }
+        // The session may have finished before this body started: watch
+        // `changed()` alone would then wait forever.
+        if *finished.borrow() {
+            return;
         }
         loop {
             tokio::select! {
@@ -245,12 +316,80 @@ async fn master(
     Ok(hls_response(master_playlist()))
 }
 
+/// HEAD for the channel-level HLS endpoints: resolve only, no upstream.
+async fn channel_head(
+    State(state): State<AppState>,
+    Path(channel): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    resolve(&state, &channel).await?;
+    Ok(StatusCode::OK)
+}
+
+/// HEAD for subtitle segments: report what a GET would, without a body.
+async fn subs_segment_head(
+    State(state): State<AppState>,
+    Path((channel, file)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    let seq = file
+        .strip_suffix(".vtt")
+        .and_then(|seq| seq.parse::<u64>().ok())
+        .ok_or_else(|| ApiError::BadRequest("expected subs/{seq}.vtt".into()))?;
+    let channel = resolve(&state, &channel).await?;
+    let options = CaptionOptions {
+        enabled: true,
+        channel_608: state.config.caption_608_channel,
+        service_708: state.config.caption_708_service,
+    };
+    let subscriber = state
+        .sessions
+        .peek(&channel, options)
+        .ok_or_else(|| ApiError::NotFound("no caption session for this channel".into()))?;
+    subscriber
+        .segment(seq)
+        .map(|_| StatusCode::OK)
+        .ok_or_else(|| {
+            ApiError::NotFound(format!("subtitle segment {seq} is no longer in the window"))
+        })
+}
+
+/// HEAD for video segments: validate the sequence against the cached
+/// playlist, without fetching the segment itself.
+async fn video_segment_head(
+    State(state): State<AppState>,
+    Path((channel, file)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    let seq = file
+        .strip_suffix(".ts")
+        .and_then(|seq| seq.parse::<u64>().ok())
+        .ok_or_else(|| ApiError::BadRequest("expected seg/{seq}.ts".into()))?;
+    let channel = resolve(&state, &channel).await?;
+    let url = state
+        .hls
+        .segment_url(channel.id, seq)
+        .await
+        .map_err(|error| ApiError::from_upstream(&error))?;
+    url.map(|_| StatusCode::OK).ok_or_else(|| {
+        ApiError::NotFound(format!(
+            "video segment {seq} is not in the current playlist"
+        ))
+    })
+}
+
 async fn subs_playlist(
     State(state): State<AppState>,
     Path(channel): Path<String>,
 ) -> Result<Response, ApiError> {
-    let subscriber = acquire_for(&state, &channel, &VttQuery::default()).await?;
-    Ok(hls_response(subscriber.playlist()))
+    let channel = resolve(&state, &channel).await?;
+    let options = CaptionOptions {
+        enabled: true,
+        channel_608: state.config.caption_608_channel,
+        service_708: state.config.caption_708_service,
+    };
+    let playlist = match state.sessions.peek(&channel, options) {
+        Some(subscriber) => subscriber.playlist(),
+        None => empty_playlist(state.config.segment_secs),
+    };
+    Ok(hls_response(playlist))
 }
 
 async fn subs_segment(
@@ -261,7 +400,16 @@ async fn subs_segment(
         .strip_suffix(".vtt")
         .and_then(|seq| seq.parse::<u64>().ok())
         .ok_or_else(|| ApiError::BadRequest("expected subs/{seq}.vtt".into()))?;
-    let subscriber = acquire_for(&state, &channel, &VttQuery::default()).await?;
+    let channel = resolve(&state, &channel).await?;
+    let options = CaptionOptions {
+        enabled: true,
+        channel_608: state.config.caption_608_channel,
+        service_708: state.config.caption_708_service,
+    };
+    let subscriber = state
+        .sessions
+        .peek(&channel, options)
+        .ok_or_else(|| ApiError::NotFound("no caption session for this channel".into()))?;
     let segment = subscriber.segment(seq).ok_or_else(|| {
         ApiError::NotFound(format!("subtitle segment {seq} is no longer in the window"))
     })?;
@@ -290,32 +438,25 @@ async fn video_segment(
         .and_then(|seq| seq.parse::<u64>().ok())
         .ok_or_else(|| ApiError::BadRequest("expected seg/{seq}.ts".into()))?;
     let channel = resolve(&state, &channel).await?;
-    let url = state
-        .hls
-        .segment_url(channel.id, seq)
-        .await
-        .map_err(|error| ApiError::from_upstream(&error))?
-        .ok_or_else(|| {
-            ApiError::NotFound(format!(
-                "video segment {seq} is not in the current playlist"
-            ))
-        })?;
-    let response = state
-        .upstream
-        .open_url(&url)
-        .await
-        .map_err(|error| ApiError::from_upstream(&error))?;
-    let stream = response
-        .bytes_stream()
-        .map(|result| result.map_err(|_| std::io::Error::other("upstream segment stream failed")));
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "video/mp2t")
-        .body(Body::from_stream(stream))
-        .map_err(|_| ApiError::Internal("could not build response".into()))
+    match state.hls.segment(channel.id, seq).await {
+        Ok(Some(bytes)) => Ok(Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "video/mp2t")
+            .body(Body::from(bytes))
+            .expect("valid response")),
+        Ok(None) => Err(ApiError::NotFound(format!(
+            "video segment {seq} is not in the current playlist"
+        ))),
+        Err(SegmentError::NotFound) => Err(ApiError::NotFound(
+            "video segment not found upstream".into(),
+        )),
+        Err(SegmentError::Upstream) => {
+            Err(ApiError::BadGateway("upstream segment fetch failed".into()))
+        }
+    }
 }
 
-/// Used by the binary and tests to bind an ephemeral port.
+/// Binds a listener and serves the router (used by the binary and tests).
 pub async fn serve(listener: tokio::net::TcpListener, state: AppState) -> std::io::Result<()> {
     axum::serve(listener, router(state)).await
 }

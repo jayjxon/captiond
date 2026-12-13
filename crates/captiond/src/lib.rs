@@ -25,3 +25,11 @@ pub mod upstream;
 
 pub use config::{Config, UpstreamFormat};
 pub use http::{AppState, router};
+
+/// Locks a mutex, ignoring poisoning: a panic elsewhere must not take the
+/// whole sidecar down.
+pub(crate) fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}

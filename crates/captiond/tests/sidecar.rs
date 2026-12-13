@@ -34,7 +34,10 @@ const PASS: &str = "pass";
 #[derive(Default)]
 struct Stats {
     live_requests: AtomicUsize,
+    live_not_found: AtomicUsize,
     active_streams: AtomicUsize,
+    hls_playlists: AtomicUsize,
+    hls_segments: AtomicUsize,
 }
 
 struct ActiveGuard(Arc<Stats>);
@@ -60,6 +63,10 @@ struct Mock {
     fail_stream: Option<u32>,
     limit_stream: Option<u32>,
     use_708: bool,
+    /// Simulates a playlist re-sync: `(old id, new id)`, applied after the
+    /// first live request for the old id returns 404.
+    resync: Option<(u32, u32)>,
+    resynced: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Default for Mock {
@@ -71,7 +78,27 @@ impl Default for Mock {
             fail_stream: None,
             limit_stream: None,
             use_708: false,
+            resync: None,
+            resynced: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+}
+
+impl Mock {
+    /// The channel list as clients see it right now.
+    fn visible_channels(&self) -> Vec<(u32, &'static str)> {
+        self.channels
+            .iter()
+            .map(|(id, name)| {
+                if let Some((old, new)) = self.resync
+                    && *id == old
+                    && self.resynced.load(Ordering::SeqCst)
+                {
+                    return (new, *name);
+                }
+                (*id, *name)
+            })
+            .collect()
     }
 }
 
@@ -94,7 +121,7 @@ async fn api(State(mock): State<Mock>, Query(query): Query<HashMap<String, Strin
         return (StatusCode::UNAUTHORIZED, "bad credentials").into_response();
     }
     let channels: Vec<_> = mock
-        .channels
+        .visible_channels()
         .iter()
         .map(|(id, name)| {
             serde_json::json!({"stream_id": id, "name": name, "num": id, "category_id": 1})
@@ -114,7 +141,11 @@ async fn live(
         .strip_suffix(".m3u8")
         .and_then(|id| id.parse::<u32>().ok())
     {
-        if !mock.channels.iter().any(|(channel, _)| *channel == id) {
+        if !mock
+            .visible_channels()
+            .iter()
+            .any(|(channel, _)| *channel == id)
+        {
             return (StatusCode::NOT_FOUND, "no such channel").into_response();
         }
         return (
@@ -129,7 +160,19 @@ async fn live(
     else {
         return (StatusCode::NOT_FOUND, "no such stream").into_response();
     };
-    if !mock.channels.iter().any(|(channel, _)| *channel == id) {
+    if let Some((old, _new)) = mock.resync
+        && id == old
+        && !mock.resynced.load(Ordering::SeqCst)
+    {
+        mock.resynced.store(true, Ordering::SeqCst);
+        mock.stats.live_not_found.fetch_add(1, Ordering::SeqCst);
+        return (StatusCode::NOT_FOUND, "playlist re-synced").into_response();
+    }
+    if !mock
+        .visible_channels()
+        .iter()
+        .any(|(channel, _)| *channel == id)
+    {
         return (StatusCode::NOT_FOUND, "no such channel").into_response();
     }
     if mock.fail_stream == Some(id) {
@@ -159,7 +202,8 @@ fn ts_stream(stats: Arc<Stats>, use_708: bool) -> impl Stream<Item = Result<Byte
     }
 }
 
-async fn hls_playlist(Path(token): Path<String>) -> Response {
+async fn hls_playlist(State(mock): State<Mock>, Path(token): Path<String>) -> Response {
+    mock.stats.hls_playlists.fetch_add(1, Ordering::SeqCst);
     let id = token.strip_prefix("tok").unwrap_or("0");
     let text = format!(
         "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:100\n\
@@ -172,7 +216,11 @@ async fn hls_playlist(Path(token): Path<String>) -> Response {
         .into_response()
 }
 
-async fn hls_segment(Path((_token, file)): Path<(String, String)>) -> Response {
+async fn hls_segment(
+    State(mock): State<Mock>,
+    Path((_token, file)): Path<(String, String)>,
+) -> Response {
+    mock.stats.hls_segments.fetch_add(1, Ordering::SeqCst);
     let seq = file
         .strip_suffix(".ts")
         .and_then(|seq| seq.parse::<u64>().ok())
@@ -368,6 +416,7 @@ fn test_config(upstream: &str) -> Config {
         linger_secs: 2,
         upstream_max_failures: 1,
         request_timeout_secs: 5,
+        token: String::new(),
     }
 }
 
@@ -403,15 +452,21 @@ async fn read_until(response: reqwest::Response, needle: &str, timeout: Duration
     let mut stream = response.bytes_stream();
     let mut body = Vec::new();
     loop {
-        let chunk = tokio::time::timeout_at(deadline, stream.next())
-            .await
-            .expect("timed out waiting for body")
-            .expect("body ended early")
-            .expect("body error");
-        body.extend_from_slice(&chunk);
-        let text = String::from_utf8_lossy(&body).into_owned();
-        if text.contains(needle) {
-            return text;
+        match tokio::time::timeout_at(deadline, stream.next()).await {
+            Err(_) => panic!("timed out waiting for body (got {} bytes)", body.len()),
+            Ok(None) => panic!(
+                "body ended early (got {} bytes: {:?})",
+                body.len(),
+                String::from_utf8_lossy(&body)
+            ),
+            Ok(Some(Err(error))) => panic!("body error: {error}"),
+            Ok(Some(Ok(chunk))) => {
+                body.extend_from_slice(&chunk);
+                let text = String::from_utf8_lossy(&body).into_owned();
+                if text.contains(needle) {
+                    return text;
+                }
+            }
         }
     }
 }
@@ -532,6 +587,15 @@ async fn vtt_serves_708_captions() {
 #[tokio::test]
 async fn hls_subtitle_playlist_advances_and_segments_have_timestamp_maps() {
     let harness = harness().await;
+    // The subtitle rendition only exists while a caption session runs.
+    let vtt = harness
+        .client
+        .get(format!("{}/vtt/1.vtt", harness.app))
+        .send()
+        .await
+        .unwrap();
+    let _ = read_until(vtt, "HI", Duration::from_secs(10)).await;
+
     let first = wait_for_playlist(&harness, "1", |playlist| playlist.contains("#EXTINF")).await;
     let first_seq = first
         .lines()
@@ -602,6 +666,26 @@ async fn video_playlist_is_rewritten_and_segments_are_proxied() {
     assert_eq!(segment.status(), StatusCode::OK);
     let bytes = segment.bytes().await.unwrap();
     assert_eq!(bytes.first(), Some(&0x47));
+}
+
+#[tokio::test]
+async fn head_vtt_validates_without_starting_a_stream() {
+    let harness = harness().await;
+    let response = harness
+        .client
+        .head(format!("{}/vtt/1.vtt", harness.app))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(harness.stats.live_requests.load(Ordering::SeqCst), 0);
+    let response = harness
+        .client
+        .head(format!("{}/vtt/nope.vtt", harness.app))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -708,4 +792,155 @@ async fn two_subscribers_share_one_upstream_connection() {
     assert!(a.contains("HI") && b.contains("HI"));
     assert_eq!(harness.stats.live_requests.load(Ordering::SeqCst), 1);
     assert_eq!(harness.stats.active_streams.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn subtitle_playlist_without_a_session_is_empty_and_starts_nothing() {
+    let harness = harness().await;
+    let playlist = harness
+        .client
+        .get(format!("{}/hls/1/subs.m3u8", harness.app))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(playlist.contains("#EXT-X-TARGETDURATION:1"), "{playlist}");
+    assert!(!playlist.contains("#EXTINF"), "{playlist}");
+    assert_eq!(harness.stats.live_requests.load(Ordering::SeqCst), 0);
+
+    let segment = harness
+        .client
+        .get(format!("{}/hls/1/subs/0.vtt", harness.app))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(segment.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn token_gates_vtt_and_hls_but_not_health_or_channels() {
+    let harness = harness_with(Mock::default(), |config| {
+        config.token = "s3cret".into();
+    })
+    .await;
+    for path in ["/vtt/1.vtt", "/hls/1/master.m3u8"] {
+        let response = harness
+            .client
+            .get(format!("{}{}", harness.app, path))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+    }
+    for path in ["/health", "/channels"] {
+        let response = harness
+            .client
+            .get(format!("{}{}", harness.app, path))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+    }
+    let wrong = harness
+        .client
+        .get(format!("{}/vtt/1.vtt?token=nope", harness.app))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+    let right = harness
+        .client
+        .get(format!("{}/vtt/1.vtt?token=s3cret", harness.app))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(right.status(), StatusCode::OK);
+    let hls = harness
+        .client
+        .get(format!("{}/hls/1/master.m3u8?token=s3cret", harness.app))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(hls.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn concurrent_video_playlist_requests_fetch_once() {
+    let harness = harness().await;
+    let mut tasks = Vec::new();
+    for _ in 0..4 {
+        let client = harness.client.clone();
+        let url = format!("{}/hls/1/video.m3u8", harness.app);
+        tasks.push(tokio::spawn(async move {
+            client.get(url).send().await.unwrap().text().await.unwrap()
+        }));
+    }
+    for task in tasks {
+        let playlist = task.await.unwrap();
+        assert!(playlist.contains("seg/100.ts"), "{playlist}");
+    }
+    assert_eq!(harness.stats.hls_playlists.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn concurrent_segment_requests_fetch_once() {
+    let harness = harness().await;
+    // Warm the video playlist so the segment URL is known.
+    let _ = harness
+        .client
+        .get(format!("{}/hls/1/video.m3u8", harness.app))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let mut tasks = Vec::new();
+    for _ in 0..4 {
+        let client = harness.client.clone();
+        let url = format!("{}/hls/1/seg/100.ts", harness.app);
+        tasks.push(tokio::spawn(async move {
+            client.get(url).send().await.unwrap().bytes().await.unwrap()
+        }));
+    }
+    for task in tasks {
+        let bytes = task.await.unwrap();
+        assert_eq!(bytes.first(), Some(&0x47));
+    }
+    assert_eq!(harness.stats.hls_segments.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_re_resolved_session_is_found_by_its_new_id() {
+    let harness = harness_with(
+        Mock {
+            resync: Some((1, 5)),
+            ..Mock::default()
+        },
+        |_| {},
+    )
+    .await;
+    let first = harness
+        .client
+        .get(format!("{}/vtt/1.vtt", harness.app))
+        .send()
+        .await
+        .unwrap();
+    let body = read_until(first, "HI", Duration::from_secs(10)).await;
+    assert!(body.contains("HI"), "{body}");
+
+    // The session moved to channel 5 after the 404: a client resolving the new
+    // id shares it instead of opening a second upstream connection.
+    let second = harness
+        .client
+        .get(format!("{}/vtt/5.vtt", harness.app))
+        .send()
+        .await
+        .unwrap();
+    let body = read_until(second, "HI", Duration::from_secs(10)).await;
+    assert!(body.contains("HI"), "{body}");
+    assert_eq!(harness.stats.live_requests.load(Ordering::SeqCst), 1);
+    assert_eq!(harness.stats.live_not_found.load(Ordering::SeqCst), 1);
 }

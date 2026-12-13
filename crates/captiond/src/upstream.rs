@@ -121,6 +121,18 @@ pub fn parse_media_playlist(text: &str, base: &Url) -> Result<HlsPlaylist, Upstr
             return Err(UpstreamError::Invalid(
                 "got a master playlist, expected a media playlist".into(),
             ));
+        } else if line.starts_with("#EXT-X-KEY") {
+            if !line.contains("METHOD=NONE") {
+                return Err(UpstreamError::Invalid(
+                    "encrypted HLS is not supported".into(),
+                ));
+            }
+        } else if line.starts_with("#EXT-X-MAP") {
+            return Err(UpstreamError::Invalid("fMP4 HLS is not supported".into()));
+        } else if line.starts_with("#EXT-X-BYTERANGE") {
+            return Err(UpstreamError::Invalid(
+                "byte-range HLS is not supported".into(),
+            ));
         } else if !line.starts_with('#') {
             if playlist.segments.len() >= MAX_PLAYLIST_SEGMENTS {
                 return Err(UpstreamError::Invalid(
@@ -130,9 +142,14 @@ pub fn parse_media_playlist(text: &str, base: &Url) -> Result<HlsPlaylist, Upstr
             let url = base
                 .join(line)
                 .map_err(|_| UpstreamError::Invalid("segment URI does not resolve".into()))?;
+            if url.origin() != base.origin() {
+                return Err(UpstreamError::Invalid(
+                    "segment URI points at another origin".into(),
+                ));
+            }
             let index = playlist.segments.len() as u64;
             playlist.segments.push(HlsSegment {
-                seq: playlist.media_sequence + index,
+                seq: playlist.media_sequence.saturating_add(index),
                 duration: pending_duration.take().unwrap_or(0.0),
                 url: url.to_string(),
             });
@@ -163,13 +180,7 @@ impl UpstreamClient {
 
     /// GET with a whole-request timeout, for small responses.
     async fn get_text_response(&self, url: &str) -> Result<Response, UpstreamError> {
-        let response = self
-            .client
-            .get(url)
-            .timeout(self.timeout())
-            .send()
-            .await
-            .map_err(|error| UpstreamError::Network(describe(&error)))?;
+        let response = self.send_headers(self.client.get(url)).await?;
         if !response.status().is_success() {
             return Err(status_error(response.status()));
         }
@@ -202,24 +213,50 @@ impl UpstreamClient {
             .get_text_response(&self.config.api_url("get_live_streams"))
             .await?;
         let body = self.read_capped(response).await?;
-        let channels =
-            serde_json::from_slice::<Vec<crate::channels::Channel>>(&body).map_err(|error| {
-                UpstreamError::Invalid(format!("channel list is not valid JSON: {error}"))
-            })?;
+        let values = serde_json::from_slice::<Vec<serde_json::Value>>(&body).map_err(|error| {
+            UpstreamError::Invalid(format!("channel list is not valid JSON: {error}"))
+        })?;
+        let total = values.len();
+        let mut channels = Vec::with_capacity(total);
+        for value in values {
+            match serde_json::from_value::<crate::channels::Channel>(value) {
+                Ok(channel) => channels.push(channel),
+                Err(error) => {
+                    tracing::debug!(%error, "skipping malformed channel entry");
+                }
+            }
+        }
+        if channels.len() < total {
+            tracing::debug!(
+                skipped = total - channels.len(),
+                "skipped malformed channel entries"
+            );
+        }
         Ok(channels)
     }
 
-    /// Opens the live TS stream. No whole-request timeout: the body is live.
+    /// Opens the live TS stream. No whole-request timeout: the body is live,
+    /// only the header phase is bounded.
     pub async fn open_live_ts(&self, channel_id: u32) -> Result<Response, UpstreamError> {
         let response = self
-            .client
-            .get(self.config.live_url(channel_id))
-            .send()
-            .await
-            .map_err(|error| UpstreamError::Network(describe(&error)))?;
+            .send_headers(self.client.get(self.config.live_url(channel_id)))
+            .await?;
         if !response.status().is_success() {
             return Err(status_error(response.status()));
         }
+        Ok(response)
+    }
+
+    /// Sends a request and waits for the response headers, bounded by the
+    /// configured timeout. The body (a live stream) is not time-limited here.
+    async fn send_headers(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<Response, UpstreamError> {
+        let response = tokio::time::timeout(self.timeout(), request.send())
+            .await
+            .map_err(|_| UpstreamError::Network("timeout"))?
+            .map_err(|error| UpstreamError::Network(describe(&error)))?;
         Ok(response)
     }
 
@@ -244,13 +281,9 @@ impl UpstreamClient {
     }
 
     /// Fetches one HLS segment (or any proxied URL) as a streaming response.
+    /// Only the header phase is time-limited.
     pub async fn open_url(&self, url: &str) -> Result<Response, UpstreamError> {
-        let response = self
-            .client
-            .get(url)
-            .send()
-            .await
-            .map_err(|error| UpstreamError::Network(describe(&error)))?;
+        let response = self.send_headers(self.client.get(url)).await?;
         if !response.status().is_success() {
             return Err(status_error(response.status()));
         }
@@ -296,6 +329,29 @@ mod tests {
     fn rejects_a_master_playlist() {
         let text = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nindex.m3u8\n";
         assert!(parse_media_playlist(text, &base()).is_err());
+    }
+
+    #[test]
+    fn rejects_encrypted_fmp4_and_byte_range_playlists() {
+        for text in [
+            "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n#EXTINF:4,\n1.ts\n",
+            "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:4,\n1.m4s\n",
+            "#EXTM3U\n#EXT-X-BYTERANGE:1000@0\n#EXTINF:4,\n1.ts\n",
+        ] {
+            assert!(parse_media_playlist(text, &base()).is_err(), "{text}");
+        }
+        // An explicitly unencrypted playlist is fine.
+        let text = "#EXTM3U\n#EXT-X-KEY:METHOD=NONE\n#EXTINF:4,\n1.ts\n";
+        assert!(parse_media_playlist(text, &base()).is_ok());
+    }
+
+    #[test]
+    fn rejects_segments_from_another_origin() {
+        let text = "#EXTM3U\n#EXTINF:4,\nhttp://evil.example/1.ts\n";
+        assert!(parse_media_playlist(text, &base()).is_err());
+        // Same origin with an absolute URL is fine.
+        let text = "#EXTM3U\n#EXTINF:4,\nhttp://tuner/other/1.ts\n";
+        assert!(parse_media_playlist(text, &base()).is_ok());
     }
 
     #[test]

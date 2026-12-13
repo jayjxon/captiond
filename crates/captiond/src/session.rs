@@ -8,13 +8,15 @@
 //!
 //! A session outlives its last subscriber by `CAPTIOND_LINGER_SECS`, which
 //! absorbs client reconnects without churning the (small) upstream stream
-//! budget. Every queue here is bounded.
+//! budget. Every queue here is bounded, every wait is either timeout-bounded
+//! or interruptible by shutdown, and a panicking supervisor still marks the
+//! session finished through [`FinishGuard`].
 
 use std::{
     collections::{HashMap, VecDeque},
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicI64, AtomicUsize, Ordering},
+        atomic::{AtomicI64, AtomicU32, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -27,9 +29,10 @@ use tracing::{debug, warn};
 use crate::{
     channels::{Channel, ChannelRegistry},
     config::{Config, UpstreamFormat},
+    lock,
     pts::PtsTracker,
     segmenter::{Segmenter, SubtitleSegment, TICKS_PER_SECOND},
-    upstream::{UpstreamClient, UpstreamError},
+    upstream::{HlsPlaylist, UpstreamClient, UpstreamError},
 };
 
 const CUE_BROADCAST_CAPACITY: usize = 256;
@@ -45,6 +48,17 @@ const BACKOFF_BASE: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// A live stream that sends nothing for this long is considered dead.
 const STALL_TIMEOUT: Duration = Duration::from_secs(60);
+/// A stream that ends sooner than this is treated as a failure, not a normal
+/// end, so an immediate-EOF upstream cannot spin the reconnect loop.
+const RAPID_RECONNECT: Duration = Duration::from_secs(5);
+/// Pause after a channel id was re-resolved.
+const RETRY_PAUSE: Duration = Duration::from_millis(500);
+
+fn backoff(failures: u32) -> Duration {
+    BACKOFF_BASE
+        .saturating_mul(1u32 << failures.saturating_sub(1).min(5))
+        .min(BACKOFF_MAX)
+}
 
 /// The caption options a group decodes, as a hashable key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -95,18 +109,15 @@ impl Group {
     }
 
     fn reset_extractor(&self) {
-        *self.extractor.lock().expect("extractor lock") = CaptionExtractor::new(self.options);
+        *lock(&self.extractor) = CaptionExtractor::new(self.options);
     }
 
     fn push_ts(&self, bytes: &[u8]) -> Vec<CaptionCue> {
-        self.extractor
-            .lock()
-            .expect("extractor lock")
-            .push_ts(bytes)
+        lock(&self.extractor).push_ts(bytes)
     }
 
     fn flush(&self) -> Vec<CaptionCue> {
-        self.extractor.lock().expect("extractor lock").flush()
+        lock(&self.extractor).flush()
     }
 
     /// Fans cues out to `/vtt` subscribers and the segmenter. Cue times are on
@@ -122,12 +133,12 @@ impl Group {
         if cues.is_empty() {
             return;
         }
-        let mut history = self.history.lock().expect("history lock");
-        let mut segments = self.segments.lock().expect("segments lock");
+        let mut history = lock(&self.history);
+        let mut segments = lock(&self.segments);
         for cue in cues {
             let cue = CaptionCue {
-                start_ticks: cue.start_ticks + timeline_offset,
-                end_ticks: cue.end_ticks + timeline_offset,
+                start_ticks: cue.start_ticks.saturating_add(timeline_offset),
+                end_ticks: cue.end_ticks.saturating_add(timeline_offset),
                 text: cue.text,
             };
             let _ = self.cue_tx.send(cue.clone());
@@ -145,9 +156,9 @@ impl Group {
         }
     }
 
-    fn advance(&self, now: i64) {
-        let mut segments = self.segments.lock().expect("segments lock");
-        segments.advance(now);
+    fn advance(&self, now: i64, tracker: &PtsTracker, timeline_offset: i64) {
+        let mut segments = lock(&self.segments);
+        segments.advance(now, |ticks| tracker.map(ticks - timeline_offset));
         let latest = segments.segments().last().map(|segment| segment.seq);
         drop(segments);
         if let Some(seq) = latest {
@@ -156,10 +167,11 @@ impl Group {
     }
 
     fn history(&self, latest_ticks: i64) -> Vec<CaptionCue> {
-        let history = self.history.lock().expect("history lock");
+        let threshold = latest_ticks.saturating_sub(VTT_REPLAY_TICKS);
+        let history = lock(&self.history);
         history
             .iter()
-            .filter(|cue| cue.end_ticks >= latest_ticks - VTT_REPLAY_TICKS)
+            .filter(|cue| cue.end_ticks >= threshold)
             .cloned()
             .collect()
     }
@@ -172,7 +184,8 @@ struct SubscriberCount {
 
 /// A live caption session for one channel.
 pub struct Session {
-    channel_id: u32,
+    /// The channel id; it changes when a 404 re-resolve finds a new id.
+    channel_id: AtomicU32,
     channel_name: String,
     groups: Mutex<HashMap<OptionsKey, Arc<Group>>>,
     subscribers: Mutex<SubscriberCount>,
@@ -181,6 +194,9 @@ pub struct Session {
     status: watch::Sender<SessionStatus>,
     latest_ticks: AtomicI64,
     timeline_offset: AtomicI64,
+    /// Last upstream HLS media sequence consumed, kept across reconnects so a
+    /// replay does not duplicate cues.
+    hls_last_seq: Mutex<Option<u64>>,
     linger: Duration,
 }
 
@@ -190,7 +206,7 @@ impl Session {
         let (finished, _) = watch::channel(false);
         let (status, _) = watch::channel(SessionStatus::Connecting);
         Self {
-            channel_id: channel.id,
+            channel_id: AtomicU32::new(channel.id),
             channel_name: channel.name.clone(),
             groups: Mutex::new(HashMap::new()),
             subscribers: Mutex::new(SubscriberCount {
@@ -202,17 +218,17 @@ impl Session {
             status,
             latest_ticks: AtomicI64::new(0),
             timeline_offset: AtomicI64::new(0),
+            hls_last_seq: Mutex::new(None),
             linger: Duration::from_secs(config.linger_secs),
         }
     }
 
+    pub fn channel_id(&self) -> u32 {
+        self.channel_id.load(Ordering::Relaxed)
+    }
+
     fn groups(&self) -> Vec<Arc<Group>> {
-        self.groups
-            .lock()
-            .expect("groups lock")
-            .values()
-            .cloned()
-            .collect()
+        lock(&self.groups).values().cloned().collect()
     }
 
     fn reset_extractors(&self) {
@@ -227,10 +243,10 @@ impl Session {
             group.handle_cues(cues, tracker, timeline_offset, max_cues);
         }
         if let Some(ticks) = tracker.latest_ticks() {
-            let now = ticks + timeline_offset;
+            let now = ticks.saturating_add(timeline_offset);
             self.latest_ticks.store(now, Ordering::Relaxed);
             for group in self.groups() {
-                group.advance(now);
+                group.advance(now, tracker, timeline_offset);
             }
         }
     }
@@ -267,25 +283,20 @@ impl Subscriber {
         self.session.finished.subscribe()
     }
 
+    pub fn is_finished(&self) -> bool {
+        *self.session.finished.borrow()
+    }
+
     pub fn history(&self) -> Vec<CaptionCue> {
         self.group.history(self.session.latest_ticks())
     }
 
     pub fn playlist(&self) -> String {
-        self.group
-            .segments
-            .lock()
-            .expect("segments lock")
-            .playlist()
+        lock(&self.group.segments).playlist()
     }
 
     pub fn segment(&self, seq: u64) -> Option<SubtitleSegment> {
-        self.group
-            .segments
-            .lock()
-            .expect("segments lock")
-            .segment(seq)
-            .cloned()
+        lock(&self.group.segments).segment(seq).cloned()
     }
 
     /// Waits until the session has an upstream connection (or reports why it
@@ -317,17 +328,17 @@ impl Subscriber {
 impl Drop for Subscriber {
     fn drop(&mut self) {
         self.group.subscribers.fetch_sub(1, Ordering::Relaxed);
-        let mut subscribers = self.session.subscribers.lock().expect("subscribers lock");
+        let mut subscribers = lock(&self.session.subscribers);
         subscribers.count = subscribers.count.saturating_sub(1);
         if subscribers.count == 0 {
-            subscribers.generation += 1;
+            subscribers.generation = subscribers.generation.wrapping_add(1);
             let generation = subscribers.generation;
             let weak = Arc::downgrade(&self.session);
             let linger = self.session.linger;
             tokio::spawn(async move {
                 tokio::time::sleep(linger).await;
                 if let Some(session) = weak.upgrade() {
-                    let subscribers = session.subscribers.lock().expect("subscribers lock");
+                    let subscribers = lock(&session.subscribers);
                     if subscribers.count == 0 && subscribers.generation == generation {
                         session.shutdown.send_replace(true);
                     }
@@ -411,13 +422,38 @@ impl SessionManager {
         Ok(subscriber)
     }
 
+    /// Read-only attach for playlist/segment requests: never starts a session
+    /// or a group, and never waits for the upstream.
+    pub fn peek(&self, channel: &Channel, options: CaptionOptions) -> Option<Subscriber> {
+        let key = OptionsKey::new(&options);
+        let sessions = lock(&self.sessions);
+        let session = sessions.get(&channel.id)?;
+        if *session.finished.borrow() || *session.shutdown.borrow() {
+            return None;
+        }
+        let group = lock(&session.groups).get(&key).cloned()?;
+        {
+            let mut subscribers = lock(&session.subscribers);
+            if subscribers.count >= MAX_SUBSCRIBERS_PER_SESSION {
+                return None;
+            }
+            subscribers.count = subscribers.count.saturating_add(1);
+            subscribers.generation = subscribers.generation.wrapping_add(1);
+        }
+        group.subscribers.fetch_add(1, Ordering::Relaxed);
+        Some(Subscriber {
+            session: session.clone(),
+            group,
+        })
+    }
+
     fn attach(
         &self,
         channel: &Channel,
         options: CaptionOptions,
     ) -> Result<Subscriber, AcquireError> {
         let key = OptionsKey::new(&options);
-        let mut sessions = self.sessions.lock().expect("sessions lock");
+        let mut sessions = lock(&self.sessions);
         let reuse = sessions
             .get(&channel.id)
             .filter(|session| !*session.finished.borrow() && !*session.shutdown.borrow());
@@ -445,7 +481,7 @@ impl SessionManager {
             }
         };
         let group = {
-            let mut groups = session.groups.lock().expect("groups lock");
+            let mut groups = lock(&session.groups);
             if !groups.contains_key(&key) && groups.len() >= MAX_GROUPS_PER_SESSION {
                 // Evict an unused option set before refusing.
                 let idle = groups
@@ -459,26 +495,52 @@ impl SessionManager {
                     None => return Err(AcquireError::Limit),
                 }
             }
-            match groups.get(&key) {
+            let group = match groups.get(&key) {
                 Some(group) => group.clone(),
                 None => {
                     let group = Arc::new(Group::new(options, &self.config));
                     groups.insert(key, group.clone());
                     group
                 }
-            }
+            };
+            // Count while holding the map lock, so eviction cannot orphan us.
+            group.subscribers.fetch_add(1, Ordering::Relaxed);
+            group
         };
         {
-            let mut subscribers = session.subscribers.lock().expect("subscribers lock");
+            let mut subscribers = lock(&session.subscribers);
             if subscribers.count >= MAX_SUBSCRIBERS_PER_SESSION {
+                group.subscribers.fetch_sub(1, Ordering::Relaxed);
                 return Err(AcquireError::Limit);
             }
-            subscribers.count += 1;
-            subscribers.generation += 1;
+            subscribers.count = subscribers.count.saturating_add(1);
+            subscribers.generation = subscribers.generation.wrapping_add(1);
         }
-        group.subscribers.fetch_add(1, Ordering::Relaxed);
         drop(sessions);
         Ok(Subscriber { session, group })
+    }
+}
+
+/// Marks the session finished and removes it from the manager map, even if
+/// the supervisor panicked.
+struct FinishGuard {
+    session: Arc<Session>,
+    sessions: Weak<Mutex<HashMap<u32, Arc<Session>>>>,
+}
+
+impl Drop for FinishGuard {
+    fn drop(&mut self) {
+        self.session.finished.send_replace(true);
+        if let Some(sessions) = self.sessions.upgrade() {
+            let mut sessions = lock(&sessions);
+            let id = self.session.channel_id();
+            if sessions
+                .get(&id)
+                .is_some_and(|current| Arc::ptr_eq(current, &self.session))
+            {
+                sessions.remove(&id);
+            }
+        }
     }
 }
 
@@ -490,24 +552,19 @@ fn spawn_supervisor(
     sessions: Weak<Mutex<HashMap<u32, Arc<Session>>>>,
 ) {
     tokio::spawn(async move {
-        supervise(session.clone(), config, registry, upstream).await;
-        session.finished.send_replace(true);
-        if let Some(sessions) = sessions.upgrade() {
-            let mut sessions = sessions.lock().expect("sessions lock");
-            if sessions
-                .get(&session.channel_id)
-                .is_some_and(|current| Arc::ptr_eq(current, &session))
-            {
-                sessions.remove(&session.channel_id);
-            }
-        }
+        let guard = FinishGuard {
+            session: session.clone(),
+            sessions: sessions.clone(),
+        };
+        supervise(session, config, registry, upstream, sessions).await;
+        drop(guard);
     });
 }
 
 enum PullOutcome {
     /// Shutdown was requested.
     Stopped,
-    /// The upstream ended the stream cleanly; reconnect.
+    /// The upstream ended the stream cleanly; reconnect with a pause.
     Ended,
     /// The channel was re-resolved; retry with the new identity.
     Retry {
@@ -525,20 +582,60 @@ async fn wait_shutdown(session: &Session) -> bool {
     shutdown.changed().await.is_ok() && *shutdown.borrow()
 }
 
+/// Sleeps, returning false when shutdown interrupted the sleep.
+async fn sleep_or_shutdown(session: &Session, duration: Duration) -> bool {
+    tokio::select! {
+        _ = tokio::time::sleep(duration) => true,
+        _ = wait_shutdown(session) => false,
+    }
+}
+
+/// Moves a session from `old_id` to `new_id` in the manager map (unless a
+/// live session already serves the new id).
+fn rekey(
+    sessions: &Weak<Mutex<HashMap<u32, Arc<Session>>>>,
+    session: &Arc<Session>,
+    old_id: u32,
+    new_id: u32,
+) {
+    session.channel_id.store(new_id, Ordering::Relaxed);
+    if old_id == new_id {
+        return;
+    }
+    let Some(sessions) = sessions.upgrade() else {
+        return;
+    };
+    let mut sessions = lock(&sessions);
+    if sessions
+        .get(&old_id)
+        .is_some_and(|current| Arc::ptr_eq(current, session))
+    {
+        sessions.remove(&old_id);
+    }
+    let vacant = sessions
+        .get(&new_id)
+        .is_none_or(|current| *current.finished.borrow() || *current.shutdown.borrow());
+    if vacant {
+        sessions.insert(new_id, session.clone());
+    }
+}
+
 async fn supervise(
     session: Arc<Session>,
     config: Arc<Config>,
     registry: Arc<ChannelRegistry>,
     upstream: UpstreamClient,
+    sessions: Weak<Mutex<HashMap<u32, Arc<Session>>>>,
 ) {
     let mut failures: u32 = 0;
-    let mut channel_id = session.channel_id;
+    let mut channel_id = session.channel_id();
     let mut channel_name = session.channel_name.clone();
     loop {
         if *session.shutdown.borrow() {
             break;
         }
         session.status.send_replace(SessionStatus::Connecting);
+        let started = tokio::time::Instant::now();
         let outcome = pull(
             &session,
             &config,
@@ -551,20 +648,43 @@ async fn supervise(
         match outcome {
             PullOutcome::Stopped => break,
             PullOutcome::Ended => {
-                debug!(channel = channel_id, "upstream stream ended, reconnecting");
-                failures = 0;
+                // A stream that ends immediately must not spin the loop.
+                let rapid = started.elapsed() < RAPID_RECONNECT;
+                failures = if rapid { failures.saturating_add(1) } else { 0 };
+                debug!(channel = channel_id, rapid, "upstream stream ended");
+                if rapid && failures >= config.upstream_max_failures {
+                    warn!(
+                        channel = channel_id,
+                        "upstream keeps ending immediately, giving up"
+                    );
+                    break;
+                }
+                let pause = if rapid {
+                    backoff(failures)
+                } else {
+                    Duration::from_secs(1)
+                };
+                if !sleep_or_shutdown(&session, pause).await {
+                    break;
+                }
             }
             PullOutcome::Retry { id, name } => {
-                if let Some(id) = id {
-                    channel_id = id;
+                if let Some(new_id) = id
+                    && new_id != channel_id
+                {
+                    rekey(&sessions, &session, channel_id, new_id);
+                    channel_id = new_id;
                 }
                 if let Some(name) = name {
                     channel_name = name;
                 }
                 failures = 0;
+                if !sleep_or_shutdown(&session, RETRY_PAUSE).await {
+                    break;
+                }
             }
             PullOutcome::Failed(error) => {
-                failures += 1;
+                failures = failures.saturating_add(1);
                 session
                     .status
                     .send_replace(SessionStatus::Failed(FailureKind::from(&error)));
@@ -576,12 +696,8 @@ async fn supervise(
                     );
                     break;
                 }
-                let backoff = BACKOFF_BASE
-                    .saturating_mul(1u32 << (failures - 1).min(5))
-                    .min(BACKOFF_MAX);
-                tokio::select! {
-                    _ = tokio::time::sleep(backoff) => {}
-                    _ = wait_shutdown(&session) => break,
+                if !sleep_or_shutdown(&session, backoff(failures)).await {
+                    break;
                 }
             }
         }
@@ -600,7 +716,11 @@ async fn pull(
     // session timeline where it stopped so segment sequence numbers and cue
     // times stay monotonic.
     let previous = session.latest_ticks();
-    let timeline_offset = if previous > 0 { previous + 1 } else { 0 };
+    let timeline_offset = if previous > 0 {
+        previous.saturating_add(1)
+    } else {
+        0
+    };
     session
         .timeline_offset
         .store(timeline_offset, Ordering::Relaxed);
@@ -643,12 +763,48 @@ async fn resolve_404(
     channel_name: &str,
 ) -> PullOutcome {
     match registry.re_resolve(channel_id, channel_name).await {
-        Ok(Some(channel)) if channel.id != channel_id => PullOutcome::Retry {
-            id: Some(channel.id),
-            name: Some(channel.name),
-        },
+        Ok(Some(channel)) if channel.id != channel_id || channel.name != channel_name => {
+            PullOutcome::Retry {
+                id: Some(channel.id),
+                name: Some(channel.name),
+            }
+        }
         Ok(_) => PullOutcome::Failed(UpstreamError::NotFound),
         Err(error) => PullOutcome::Failed(error),
+    }
+}
+
+/// Opens a connection while staying interruptible by shutdown.
+async fn open_ts(
+    session: &Session,
+    upstream: &UpstreamClient,
+    channel_id: u32,
+) -> Result<Option<reqwest::Response>, UpstreamError> {
+    tokio::select! {
+        _ = wait_shutdown(session) => Ok(None),
+        result = upstream.open_live_ts(channel_id) => result.map(Some),
+    }
+}
+
+async fn open_playlist(
+    session: &Session,
+    upstream: &UpstreamClient,
+    channel_id: u32,
+) -> Result<Option<HlsPlaylist>, UpstreamError> {
+    tokio::select! {
+        _ = wait_shutdown(session) => Ok(None),
+        result = upstream.fetch_hls_playlist(channel_id) => result.map(Some),
+    }
+}
+
+async fn open_segment(
+    session: &Session,
+    upstream: &UpstreamClient,
+    url: &str,
+) -> Result<Option<reqwest::Response>, UpstreamError> {
+    tokio::select! {
+        _ = wait_shutdown(session) => Ok(None),
+        result = upstream.open_url(url) => result.map(Some),
     }
 }
 
@@ -663,8 +819,9 @@ async fn pull_ts(
     tracker: &mut PtsTracker,
     timeline_offset: i64,
 ) -> PullOutcome {
-    let response = match upstream.open_live_ts(channel_id).await {
-        Ok(response) => response,
+    let response = match open_ts(session, upstream, channel_id).await {
+        Ok(Some(response)) => response,
+        Ok(None) => return PullOutcome::Stopped,
         Err(UpstreamError::NotFound) => {
             return resolve_404(registry, channel_id, channel_name).await;
         }
@@ -709,57 +866,82 @@ async fn pull_hls(
     tracker: &mut PtsTracker,
     timeline_offset: i64,
 ) -> PullOutcome {
-    let mut last_seq: Option<u64> = None;
+    // Consumed sequence numbers survive reconnects; a restarted upstream
+    // playlist (lower media sequence) is treated as a new stream.
+    let mut last_seq = *lock(&session.hls_last_seq);
     let mut last_progress = tokio::time::Instant::now();
     loop {
         if *session.shutdown.borrow() {
             return PullOutcome::Stopped;
         }
-        let playlist = match upstream.fetch_hls_playlist(channel_id).await {
-            Ok(playlist) => playlist,
+        let playlist = match open_playlist(session, upstream, channel_id).await {
+            Ok(Some(playlist)) => playlist,
+            Ok(None) => return PullOutcome::Stopped,
             Err(UpstreamError::NotFound) => {
                 return resolve_404(registry, channel_id, channel_name).await;
             }
             Err(error) => return PullOutcome::Failed(error),
         };
         session.status.send_replace(SessionStatus::Streaming);
+        if playlist
+            .last_seq()
+            .is_some_and(|last| last_seq.is_some_and(|seen| last < seen))
+        {
+            last_seq = None;
+            *lock(&session.hls_last_seq) = None;
+        }
         let pause = Duration::from_secs(playlist.target_duration.clamp(1, 10)) / 2;
         let mut new_segments = 0;
         for segment in playlist.segments {
             if last_seq.is_some_and(|last| segment.seq <= last) {
                 continue;
             }
-            if *session.shutdown.borrow() {
-                return PullOutcome::Stopped;
-            }
-            let response = match upstream.open_url(&segment.url).await {
-                Ok(response) => response,
+            let response = match open_segment(session, upstream, &segment.url).await {
+                Ok(Some(response)) => response,
+                Ok(None) => return PullOutcome::Stopped,
                 Err(error) => return PullOutcome::Failed(error),
             };
             let mut stream = response.bytes_stream();
-            while let Some(chunk) = stream.next().await {
-                match chunk {
-                    Ok(bytes) => {
-                        tracker.scan(&bytes);
-                        session.feed(&bytes, tracker, timeline_offset, config.vtt_max_cues);
+            let mut shutdown = session.shutdown.subscribe();
+            loop {
+                tokio::select! {
+                    changed = shutdown.changed() => {
+                        if changed.is_ok() && *shutdown.borrow() {
+                            return PullOutcome::Stopped;
+                        }
                     }
-                    Err(_) => return PullOutcome::Failed(UpstreamError::Network("stream error")),
+                    chunk = tokio::time::timeout(STALL_TIMEOUT, stream.next()) => {
+                        match chunk {
+                            Err(_) => return PullOutcome::Failed(UpstreamError::Network("segment stalled")),
+                            Ok(None) => break,
+                            Ok(Some(Err(_))) => return PullOutcome::Failed(UpstreamError::Network("stream error")),
+                            Ok(Some(Ok(bytes))) => {
+                                tracker.scan(&bytes);
+                                session.feed(&bytes, tracker, timeline_offset, config.vtt_max_cues);
+                            }
+                        }
+                    }
                 }
             }
             last_seq = Some(segment.seq);
+            *lock(&session.hls_last_seq) = last_seq;
             new_segments += 1;
             last_progress = tokio::time::Instant::now();
         }
         if last_progress.elapsed() > STALL_TIMEOUT {
             return PullOutcome::Failed(UpstreamError::Network("hls playlist stopped advancing"));
         }
-        if playlist.end_list && new_segments == 0 {
+        if playlist.end_list {
             session.flush(tracker, timeline_offset, config.vtt_max_cues);
             return PullOutcome::Ended;
         }
-        tokio::select! {
-            _ = tokio::time::sleep(if new_segments > 0 { Duration::from_millis(250) } else { pause }) => {}
-            _ = wait_shutdown(session) => return PullOutcome::Stopped,
+        let pause = if new_segments > 0 {
+            Duration::from_millis(250)
+        } else {
+            pause
+        };
+        if !sleep_or_shutdown(session, pause).await {
+            return PullOutcome::Stopped;
         }
     }
 }
