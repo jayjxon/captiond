@@ -285,14 +285,40 @@ pub fn rewrite_media_playlist(
 }
 
 /// The master playlist: one proxied video variant plus the subtitle rendition.
-pub fn master_playlist() -> String {
+///
+/// URIs are absolute (with `query`, the token when configured): a client that
+/// resolves a relative reference against the playlist URI drops its query
+/// string per RFC 3986 and would lose the token.
+pub fn master_playlist(base: &str, channel_id: u32, query: &str) -> String {
     let mut out = String::from("#EXTM3U\n#EXT-X-VERSION:3\n");
-    out.push_str(
+    out.push_str(&format!(
         "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"English\",DEFAULT=YES,\
-         AUTOSELECT=YES,FORCED=NO,LANGUAGE=\"en\",URI=\"subs.m3u8\"\n",
-    );
+         AUTOSELECT=YES,FORCED=NO,LANGUAGE=\"en\",URI=\"{base}/hls/{channel_id}/subs.m3u8{query}\"\n"
+    ));
     out.push_str("#EXT-X-STREAM-INF:BANDWIDTH=5000000,SUBTITLES=\"subs\"\n");
-    out.push_str("video.m3u8\n");
+    out.push_str(&format!("{base}/hls/{channel_id}/video.m3u8{query}\n"));
+    out
+}
+
+/// Makes every relative URI line absolute under `prefix` and appends `query`
+/// (the token) to it. Tag lines and already-absolute URIs are left alone.
+pub fn absolutize_playlist(playlist: &str, prefix: &str, query: &str) -> String {
+    let mut out = String::with_capacity(playlist.len() + 64);
+    for line in playlist.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('#') || line.contains("://") {
+            // Tags and already-absolute URIs are emitted as they are.
+            out.push_str(line);
+        } else {
+            out.push_str(prefix);
+            out.push_str(line);
+            out.push_str(query);
+        }
+        out.push('\n');
+    }
     out
 }
 
@@ -323,11 +349,45 @@ mod tests {
     }
 
     #[test]
-    fn master_has_a_subtitle_rendition() {
-        let master = master_playlist();
-        assert!(master.contains("TYPE=SUBTITLES"));
-        assert!(master.contains("URI=\"subs.m3u8\""));
-        assert!(master.contains("video.m3u8"));
+    fn master_has_absolute_tokenized_renditions() {
+        let master = master_playlist("https://captions.example", 12, "?token=s3cret");
+        assert!(master.contains("TYPE=SUBTITLES"), "{master}");
+        assert!(
+            master.contains("URI=\"https://captions.example/hls/12/subs.m3u8?token=s3cret\""),
+            "{master}"
+        );
+        assert!(
+            master.contains("\nhttps://captions.example/hls/12/video.m3u8?token=s3cret\n"),
+            "{master}"
+        );
+        // Without a token the query disappears entirely.
+        let master = master_playlist("http://captiond:9192", 3, "");
+        assert!(
+            master.contains("URI=\"http://captiond:9192/hls/3/subs.m3u8\""),
+            "{master}"
+        );
+        assert!(
+            master.contains("http://captiond:9192/hls/3/video.m3u8"),
+            "{master}"
+        );
+    }
+
+    #[test]
+    fn relative_uris_are_absolutized_with_the_query() {
+        let playlist = "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:7\n#EXTINF:4.000,\nseg/7.ts\nseg/8.ts\n";
+        let text = absolutize_playlist(playlist, "https://captions.example/hls/12/", "?token=t");
+        assert_eq!(
+            text,
+            "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:7\n#EXTINF:4.000,\n\
+             https://captions.example/hls/12/seg/7.ts?token=t\n\
+             https://captions.example/hls/12/seg/8.ts?token=t\n"
+        );
+        // No token: no query.
+        let text = absolutize_playlist("seg/1.ts\n", "http://host/hls/1/", "");
+        assert_eq!(text, "http://host/hls/1/seg/1.ts\n");
+        // An already-absolute URI is not prefixed twice.
+        let text = absolutize_playlist("https://cdn/1.ts\n", "http://host/", "?token=t");
+        assert_eq!(text, "https://cdn/1.ts\n");
     }
 
     #[test]

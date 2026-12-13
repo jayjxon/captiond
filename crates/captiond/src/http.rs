@@ -20,7 +20,7 @@ use crate::{
     channels::{Channel, ChannelInfo, ChannelRegistry},
     config::Config,
     error::ApiError,
-    hls::{HlsProxy, SegmentError, master_playlist},
+    hls::{self, HlsProxy, SegmentError, master_playlist},
     playlist,
     segmenter::cue_block,
     session::{SessionManager, Subscriber},
@@ -335,9 +335,12 @@ fn vtt_stream(
 async fn master(
     State(state): State<AppState>,
     Path(channel): Path<String>,
+    headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    resolve(&state, &channel).await?;
-    Ok(hls_response(master_playlist()))
+    let channel = resolve(&state, &channel).await?;
+    let base = playlist::request_base(&headers);
+    let query = playlist::token_query(&state.config.token);
+    Ok(hls_response(master_playlist(&base, channel.id, &query)))
 }
 
 /// HEAD for the channel-level HLS endpoints: resolve only, no upstream.
@@ -402,6 +405,7 @@ async fn video_segment_head(
 async fn subs_playlist(
     State(state): State<AppState>,
     Path(channel): Path<String>,
+    headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let channel = resolve(&state, &channel).await?;
     let options = CaptionOptions {
@@ -416,7 +420,11 @@ async fn subs_playlist(
     // and the caption session share Dispatcharr's upstream worker, so a video
     // client plus this session costs no extra provider slot.
     let subscriber = acquire(&state, &channel, options).await?;
-    Ok(hls_response(subscriber.playlist()))
+    let base = playlist::request_base(&headers);
+    let query = playlist::token_query(&state.config.token);
+    let prefix = format!("{base}/hls/{}/", channel.id);
+    let body = hls::absolutize_playlist(&subscriber.playlist(), &prefix, &query);
+    Ok(hls_response(body))
 }
 
 async fn subs_segment(
@@ -446,6 +454,7 @@ async fn subs_segment(
 async fn video_playlist(
     State(state): State<AppState>,
     Path(channel): Path<String>,
+    headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let channel = resolve(&state, &channel).await?;
     let playlist = state
@@ -453,6 +462,10 @@ async fn video_playlist(
         .playlist(channel.id)
         .await
         .map_err(|error| ApiError::from_upstream(&error))?;
+    let base = playlist::request_base(&headers);
+    let query = playlist::token_query(&state.config.token);
+    let prefix = format!("{base}/hls/{}/", channel.id);
+    let playlist = hls::absolutize_playlist(&playlist, &prefix, &query);
     Ok(hls_response(playlist))
 }
 

@@ -487,6 +487,17 @@ async fn read_until(response: reqwest::Response, needle: &str, timeout: Duration
     }
 }
 
+/// Sequence number of the first subtitle segment, from a relative or an
+/// absolute URI line.
+fn subtitle_seq(playlist: &str) -> u64 {
+    playlist
+        .lines()
+        .find_map(|line| line.split("/subs/").nth(1))
+        .and_then(|rest| rest.split(['.', '?']).next())
+        .and_then(|seq| seq.parse().ok())
+        .expect("segment in playlist")
+}
+
 fn media_sequence(playlist: &str) -> u64 {
     playlist
         .lines()
@@ -500,11 +511,20 @@ async fn wait_for_playlist(
     channel: &str,
     predicate: impl Fn(&str) -> bool,
 ) -> String {
+    wait_for_playlist_with(harness, channel, "", predicate).await
+}
+
+async fn wait_for_playlist_with(
+    harness: &Harness,
+    channel: &str,
+    query: &str,
+    predicate: impl Fn(&str) -> bool,
+) -> String {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
         let text = harness
             .client
-            .get(format!("{}/hls/{channel}/subs.m3u8", harness.app))
+            .get(format!("{}/hls/{channel}/subs.m3u8{query}", harness.app))
             .send()
             .await
             .unwrap()
@@ -743,12 +763,7 @@ async fn hls_subtitle_playlist_advances_and_segments_have_timestamp_maps() {
     let _ = read_until(vtt, "HI", Duration::from_secs(10)).await;
 
     let first = wait_for_playlist(&harness, "1", |playlist| playlist.contains("#EXTINF")).await;
-    let first_seq = first
-        .lines()
-        .find_map(|line| line.strip_prefix("subs/"))
-        .and_then(|line| line.strip_suffix(".vtt"))
-        .and_then(|seq| seq.parse::<u64>().ok())
-        .expect("segment in playlist");
+    let first_seq = subtitle_seq(&first);
 
     let segment = harness
         .client
@@ -783,8 +798,14 @@ async fn master_playlist_has_a_subtitle_rendition() {
         .await
         .unwrap();
     assert!(master.contains("TYPE=SUBTITLES"), "{master}");
-    assert!(master.contains("URI=\"subs.m3u8\""), "{master}");
-    assert!(master.contains("video.m3u8"), "{master}");
+    assert!(
+        master.contains(&format!("URI=\"{}/hls/1/subs.m3u8\"", harness.app)),
+        "{master}"
+    );
+    assert!(
+        master.contains(&format!("{}/hls/1/video.m3u8", harness.app)),
+        "{master}"
+    );
 }
 
 #[tokio::test]
@@ -812,6 +833,167 @@ async fn video_playlist_is_rewritten_and_segments_are_proxied() {
     assert_eq!(segment.status(), StatusCode::OK);
     let bytes = segment.bytes().await.unwrap();
     assert_eq!(bytes.first(), Some(&0x47));
+}
+
+/// Every URI inside a generated playlist is absolute and carries the token:
+/// a client resolving a relative reference would drop the query (RFC 3986)
+/// and get a 401 on the follow-up request.
+#[tokio::test]
+async fn playlists_carry_absolute_tokenized_uris() {
+    let harness = harness_with(Mock::default(), |config| {
+        config.token = "s3cret".into();
+    })
+    .await;
+    let query = "?token=s3cret";
+    let master = harness
+        .client
+        .get(format!("{}/hls/1/master.m3u8{query}", harness.app))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        master.contains(&format!("URI=\"{}/hls/1/subs.m3u8{query}\"", harness.app)),
+        "{master}"
+    );
+    assert!(
+        master.contains(&format!("{}/hls/1/video.m3u8{query}", harness.app)),
+        "{master}"
+    );
+
+    let video = harness
+        .client
+        .get(format!("{}/hls/1/video.m3u8{query}", harness.app))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        video.contains(&format!("{}/hls/1/seg/100.ts{query}", harness.app)),
+        "{video}"
+    );
+    assert!(
+        video.contains(&format!("{}/hls/1/seg/101.ts{query}", harness.app)),
+        "{video}"
+    );
+
+    let subs = wait_for_playlist_with(&harness, "1", query, |playlist| {
+        playlist.contains("#EXTINF")
+    })
+    .await;
+    let seq = subtitle_seq(&subs);
+    assert!(
+        subs.contains(&format!("{}/hls/1/subs/{seq}.vtt{query}", harness.app)),
+        "{subs}"
+    );
+}
+
+#[tokio::test]
+async fn playlists_omit_the_query_when_no_token_is_configured() {
+    let harness = harness().await;
+    let master = harness
+        .client
+        .get(format!("{}/hls/1/master.m3u8", harness.app))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let video = harness
+        .client
+        .get(format!("{}/hls/1/video.m3u8", harness.app))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let subs = wait_for_playlist(&harness, "1", |playlist| playlist.contains("#EXTINF")).await;
+    for playlist in [&master, &video, &subs] {
+        assert!(!playlist.contains("token="), "{playlist}");
+    }
+    assert!(
+        master.contains(&format!("URI=\"{}/hls/1/subs.m3u8\"", harness.app)),
+        "{master}"
+    );
+    assert!(
+        video.contains(&format!("{}/hls/1/seg/100.ts", harness.app)),
+        "{video}"
+    );
+    assert!(
+        subs.contains(&format!(
+            "{}/hls/1/subs/{}.vtt",
+            harness.app,
+            subtitle_seq(&subs)
+        )),
+        "{subs}"
+    );
+}
+
+/// Follows the chain exactly as written, the way ffprobe does: nothing is
+/// stripped from the URIs, so a relative reference (or a lost query) breaks
+/// the walk.
+#[tokio::test]
+async fn a_probe_following_the_chain_keeps_the_token() {
+    let harness = harness_with(Mock::default(), |config| {
+        config.token = "s3cret".into();
+    })
+    .await;
+    let master = harness
+        .client
+        .get(format!("{}/hls/1/master.m3u8?token=s3cret", harness.app))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let variant = master
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('#'))
+        .expect("video variant");
+    assert!(variant.starts_with(&harness.app), "{variant}");
+    assert!(variant.ends_with("?token=s3cret"), "{variant}");
+
+    let video = harness
+        .client
+        .get(variant)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let segment = video
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('#'))
+        .expect("video segment");
+    assert!(segment.starts_with(&harness.app), "{segment}");
+    assert!(segment.ends_with("?token=s3cret"), "{segment}");
+    let response = harness.client.get(segment).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.bytes().await.unwrap().first(), Some(&0x47));
+
+    let media = master
+        .lines()
+        .find(|line| line.starts_with("#EXT-X-MEDIA:"))
+        .expect("subtitle rendition");
+    let subs = media
+        .split("URI=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("subtitle URI");
+    assert!(subs.starts_with(&harness.app), "{subs}");
+    assert!(subs.ends_with("?token=s3cret"), "{subs}");
+    let response = harness.client.get(subs).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
 }
 
 #[tokio::test]
@@ -955,7 +1137,10 @@ async fn player_flow_fills_the_subtitle_rendition_without_a_vtt_client() {
         .text()
         .await
         .unwrap();
-    assert!(master.contains("URI=\"subs.m3u8\""), "{master}");
+    assert!(
+        master.contains(&format!("URI=\"{}/hls/1/subs.m3u8\"", harness.app)),
+        "{master}"
+    );
     let video = harness
         .client
         .get(format!("{}/hls/1/video.m3u8", harness.app))
@@ -965,12 +1150,7 @@ async fn player_flow_fills_the_subtitle_rendition_without_a_vtt_client() {
     assert_eq!(video.status(), StatusCode::OK);
 
     let playlist = wait_for_playlist(&harness, "1", |playlist| playlist.contains("#EXTINF")).await;
-    let seq = playlist
-        .lines()
-        .find_map(|line| line.strip_prefix("subs/"))
-        .and_then(|line| line.strip_suffix(".vtt"))
-        .and_then(|seq| seq.parse::<u64>().ok())
-        .expect("segment in playlist");
+    let seq = subtitle_seq(&playlist);
     let segment = harness
         .client
         .get(format!("{}/hls/1/subs/{seq}.vtt", harness.app))

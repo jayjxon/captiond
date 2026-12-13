@@ -53,6 +53,17 @@ fn attr(value: &str) -> String {
         .collect()
 }
 
+/// The `?token=...` query for self-referencing URIs, empty when no token is
+/// configured. Playlist URIs must carry it themselves: relative references
+/// resolve against the playlist URI without its query (RFC 3986).
+pub fn token_query(token: &str) -> String {
+    if token.is_empty() {
+        String::new()
+    } else {
+        format!("?token={}", urlencoding::encode(token))
+    }
+}
+
 /// The display title after the comma: one line, no control characters.
 fn title(value: &str) -> String {
     value
@@ -64,11 +75,7 @@ fn title(value: &str) -> String {
 /// Renders the playlist. `base` is `scheme://host` without a trailing slash;
 /// `token` is appended to every stream URL only when non-empty.
 pub fn render(entries: &[PlaylistChannel], base: &str, token: &str) -> String {
-    let query = if token.is_empty() {
-        String::new()
-    } else {
-        format!("?token={}", urlencoding::encode(token))
-    };
+    let query = token_query(token);
     let mut out = String::from("#EXTM3U\n");
     for entry in entries {
         let channel = &entry.channel;
