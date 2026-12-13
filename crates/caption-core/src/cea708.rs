@@ -216,25 +216,25 @@ impl Service {
     }
 
     fn clear_windows(&mut self, map: u8) {
-        for id in 0..WINDOWS {
+        for (id, window) in self.windows.iter_mut().enumerate() {
             if map & (1 << id) != 0 {
-                self.windows[id].clear();
+                window.clear();
             }
         }
     }
 
     fn set_visible(&mut self, map: u8, visible: bool) {
-        for id in 0..WINDOWS {
-            if map & (1 << id) != 0 && self.windows[id].defined {
-                self.windows[id].visible = visible;
+        for (id, window) in self.windows.iter_mut().enumerate() {
+            if map & (1 << id) != 0 && window.defined {
+                window.visible = visible;
             }
         }
     }
 
     fn toggle_windows(&mut self, map: u8) {
-        for id in 0..WINDOWS {
-            if map & (1 << id) != 0 && self.windows[id].defined {
-                self.windows[id].visible = !self.windows[id].visible;
+        for (id, window) in self.windows.iter_mut().enumerate() {
+            if map & (1 << id) != 0 && window.defined {
+                window.visible = !window.visible;
             }
         }
     }
