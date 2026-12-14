@@ -21,7 +21,9 @@ use std::{
     time::Duration,
 };
 
-use caption_core::{Caption608Channel, CaptionCue, CaptionExtractor, CaptionOptions};
+use caption_core::{
+    Caption608Channel, CaptionCue, CaptionEvent, CaptionExtractor, CaptionOptions, CaptionOutput,
+};
 use futures::StreamExt;
 use tokio::sync::{broadcast, watch};
 use tracing::{debug, warn};
@@ -53,6 +55,15 @@ const STALL_TIMEOUT: Duration = Duration::from_secs(60);
 const RAPID_RECONNECT: Duration = Duration::from_secs(5);
 /// Pause after a channel id was re-resolved.
 const RETRY_PAUSE: Duration = Duration::from_millis(500);
+
+/// Moves a cue from the extractor's timeline onto the session timeline.
+fn offset_cue(cue: CaptionCue, timeline_offset: i64) -> CaptionCue {
+    CaptionCue {
+        start_ticks: cue.start_ticks.saturating_add(timeline_offset),
+        end_ticks: cue.end_ticks.saturating_add(timeline_offset),
+        text: cue.text,
+    }
+}
 
 fn backoff(failures: u32) -> Duration {
     BACKOFF_BASE
@@ -112,45 +123,59 @@ impl Group {
         *lock(&self.extractor) = CaptionExtractor::new(self.options);
     }
 
-    fn push_ts(&self, bytes: &[u8]) -> Vec<CaptionCue> {
-        lock(&self.extractor).push_ts(bytes)
+    fn push_output(&self, bytes: &[u8]) -> CaptionOutput {
+        lock(&self.extractor).push_ts_output(bytes)
     }
 
-    fn flush(&self) -> Vec<CaptionCue> {
-        lock(&self.extractor).flush()
+    fn flush_output(&self) -> CaptionOutput {
+        lock(&self.extractor).flush_output()
     }
 
-    /// Fans cues out to `/vtt` subscribers and the segmenter. Cue times are on
-    /// the session timeline (`timeline_offset` continues across reconnects),
-    /// while `tracker` knows the current connection's PTS.
-    fn handle_cues(
+    /// Fans output out to `/vtt` subscribers and the segmenter. Cue times are
+    /// on the session timeline (`timeline_offset` continues across
+    /// reconnects), while `tracker` knows the current connection's PTS.
+    ///
+    /// Closed cues feed the WebVTT stream and its history; display-time
+    /// events feed the HLS segmenter, so subtitle segments carry text as soon
+    /// as it is shown instead of after it is erased.
+    fn handle_output(
         &self,
-        cues: Vec<CaptionCue>,
+        output: CaptionOutput,
         tracker: &PtsTracker,
         timeline_offset: i64,
         max_cues: usize,
     ) {
-        if cues.is_empty() {
+        let CaptionOutput { cues, events } = output;
+        if !cues.is_empty() {
+            let mut history = lock(&self.history);
+            for cue in cues {
+                let cue = offset_cue(cue, timeline_offset);
+                let _ = self.cue_tx.send(cue.clone());
+                history.push_back(cue);
+                while history.len() > max_cues {
+                    history.pop_front();
+                }
+            }
+        }
+        if events.is_empty() {
             return;
         }
-        let mut history = lock(&self.history);
         let mut segments = lock(&self.segments);
-        for cue in cues {
-            let cue = CaptionCue {
-                start_ticks: cue.start_ticks.saturating_add(timeline_offset),
-                end_ticks: cue.end_ticks.saturating_add(timeline_offset),
-                text: cue.text,
+        for event in events {
+            let event = match event {
+                CaptionEvent::Show { id, cue } => CaptionEvent::Show {
+                    id,
+                    cue: offset_cue(cue, timeline_offset),
+                },
+                CaptionEvent::End { id, end_ticks } => CaptionEvent::End {
+                    id,
+                    end_ticks: end_ticks.saturating_add(timeline_offset),
+                },
             };
-            let _ = self.cue_tx.send(cue.clone());
-            history.push_back(cue.clone());
-            while history.len() > max_cues {
-                history.pop_front();
-            }
-            segments.push_cue(&cue, |ticks| tracker.map(ticks - timeline_offset));
+            segments.push_event(&event, |ticks| tracker.map(ticks - timeline_offset));
         }
         let latest = segments.segments().last().map(|segment| segment.seq);
         drop(segments);
-        drop(history);
         if let Some(seq) = latest {
             let _ = self.segment_tx.send(seq);
         }
@@ -239,8 +264,8 @@ impl Session {
 
     fn feed(&self, bytes: &[u8], tracker: &PtsTracker, timeline_offset: i64, max_cues: usize) {
         for group in self.groups() {
-            let cues = group.push_ts(bytes);
-            group.handle_cues(cues, tracker, timeline_offset, max_cues);
+            let output = group.push_output(bytes);
+            group.handle_output(output, tracker, timeline_offset, max_cues);
         }
         if let Some(ticks) = tracker.latest_ticks() {
             let now = ticks.saturating_add(timeline_offset);
@@ -253,8 +278,8 @@ impl Session {
 
     fn flush(&self, tracker: &PtsTracker, timeline_offset: i64, max_cues: usize) {
         for group in self.groups() {
-            let cues = group.flush();
-            group.handle_cues(cues, tracker, timeline_offset, max_cues);
+            let output = group.flush_output();
+            group.handle_output(output, tracker, timeline_offset, max_cues);
         }
     }
 

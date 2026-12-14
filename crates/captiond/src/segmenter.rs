@@ -1,14 +1,17 @@
 //! HLS subtitle segmentation.
 //!
-//! The extractor emits cues when a caption *ends*, so the segmenter runs on a
-//! fixed clock (the PTS-derived stream clock) rather than on cue arrival:
-//! segments are cut every `CAPTIOND_SEGMENT_SECS`, cues are clipped to segment
-//! boundaries, and sequence numbers stay contiguous for the life of a
-//! session.
+//! Captions arrive as display-time events: text is written into the segments
+//! as soon as it is visible, with a provisional end, and amended when it is
+//! erased. The segmenter runs on a fixed clock (the PTS-derived stream
+//! clock) rather than on event arrival: segments are cut every
+//! `CAPTIOND_SEGMENT_SECS`, pieces are clipped to segment boundaries, and
+//! sequence numbers stay contiguous for the life of a session.
 //!
 //! A segment is only published once it is `LAG_SEGMENTS` behind the clock, so
-//! a cue that started in it but closed later can still be added. Segments are
-//! kept in a bounded ring (`CAPTIOND_HLS_WINDOW`).
+//! a caption that started in it but continued later can still be extended or
+//! clipped. Once published a segment is immutable, which bounds any stale
+//! text to one segment. Segments are kept in a bounded ring
+//! (`CAPTIOND_HLS_WINDOW`).
 //!
 //! Large forward jumps in the stream clock (a PTS discontinuity after an
 //! encoder restart) are treated as a gap: the intervening empty segments are
@@ -17,7 +20,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use caption_core::CaptionCue;
+use caption_core::{CaptionCue, CaptionEvent, CueId};
 
 pub const TICKS_PER_SECOND: i64 = 90_000;
 
@@ -119,10 +122,46 @@ impl SubtitleSegment {
     }
 }
 
+/// A cue piece before its segment is published. `id` is kept only while the
+/// segment is mutable, so a display-time caption can still be amended.
+#[derive(Debug, Clone)]
+struct StoredPiece {
+    id: Option<CueId>,
+    piece: CuePiece,
+}
+
 #[derive(Default, Debug)]
 struct OpenSegment {
-    cues: Vec<CuePiece>,
+    cues: Vec<StoredPiece>,
     start_pts: Option<u64>,
+}
+
+impl OpenSegment {
+    /// Adds a piece unless the same text already covers its range (608 and
+    /// 708 often carry the same caption).
+    fn push(&mut self, id: Option<CueId>, piece: CuePiece) {
+        // A continuation of the same caption extends the last piece in place
+        // instead of leaving a run of adjacent identical cues.
+        if let Some(existing) = self.cues.iter_mut().find(|existing| {
+            existing.id == id
+                && existing.piece.text == piece.text
+                && existing.piece.end_ticks == piece.start_ticks
+        }) {
+            existing.piece.end_ticks = piece.end_ticks;
+            return;
+        }
+        if self.cues.len() >= MAX_CUES_PER_SEGMENT {
+            return;
+        }
+        let duplicate = self.cues.iter().any(|existing| {
+            existing.piece.text == piece.text
+                && piece.start_ticks < existing.piece.end_ticks
+                && existing.piece.start_ticks < piece.end_ticks
+        });
+        if !duplicate {
+            self.cues.push(StoredPiece { id, piece });
+        }
+    }
 }
 
 /// Cuts a cue stream into fixed-length subtitle segments.
@@ -184,6 +223,48 @@ impl Segmenter {
     /// Adds a cue (clipped to segment boundaries) and advances the clock to
     /// the cue's end. `anchor` maps an extractor tick to the MPEG-TS PTS.
     pub fn push_cue(&mut self, cue: &CaptionCue, anchor: impl Fn(i64) -> Option<u64>) {
+        self.push_piece(cue, None, &anchor, true);
+    }
+
+    /// Adds a display-time event.
+    ///
+    /// A `Show` writes its text into the open segments (the end is
+    /// provisional) without moving the clock: the stream clock decides when a
+    /// segment is complete. An `End` clips every still-open piece of that cue,
+    /// which bounds stale text to what was already published.
+    pub fn push_event(&mut self, event: &CaptionEvent, anchor: impl Fn(i64) -> Option<u64>) {
+        match event {
+            CaptionEvent::Show { id, cue } => self.push_piece(cue, Some(*id), &anchor, false),
+            CaptionEvent::End { id, end_ticks } => self.amend(*id, *end_ticks),
+        }
+    }
+
+    /// Clips a displayed caption to its true end in segments that are still
+    /// open. Published segments stay immutable: a late end leaves at most one
+    /// segment of stale text.
+    pub fn amend(&mut self, id: CueId, end_ticks: i64) {
+        let end = end_ticks.max(0);
+        for segment in self.open.values_mut() {
+            segment.cues.retain_mut(|stored| {
+                if stored.id != Some(id) {
+                    return true;
+                }
+                if stored.piece.start_ticks >= end {
+                    return false;
+                }
+                stored.piece.end_ticks = stored.piece.end_ticks.min(end);
+                stored.piece.end_ticks > stored.piece.start_ticks
+            });
+        }
+    }
+
+    fn push_piece(
+        &mut self,
+        cue: &CaptionCue,
+        id: Option<CueId>,
+        anchor: &impl Fn(i64) -> Option<u64>,
+        advance_clock: bool,
+    ) {
         let start = cue.start_ticks.max(0);
         let end = cue
             .end_ticks
@@ -204,17 +285,20 @@ impl Segmenter {
                     cues: Vec::new(),
                     start_pts: anchor(seg_start),
                 });
-                if entry.cues.len() < MAX_CUES_PER_SEGMENT {
-                    entry.cues.push(CuePiece {
+                entry.push(
+                    id,
+                    CuePiece {
                         start_ticks: piece_start,
                         end_ticks: piece_end,
                         text: cue.text.clone(),
-                    });
-                }
+                    },
+                );
             }
             index = index.saturating_add(1);
         }
-        self.advance(end, anchor);
+        if advance_clock {
+            self.advance(end, anchor);
+        }
     }
 
     /// Advances the stream clock, publishing segments that are far enough
@@ -277,9 +361,10 @@ impl Segmenter {
     fn finalize(&mut self, index: i64, anchor: &impl Fn(i64) -> Option<u64>) {
         let mut open = self.open.remove(&index).unwrap_or_default();
         open.cues.sort_by(|a, b| {
-            a.start_ticks
-                .cmp(&b.start_ticks)
-                .then_with(|| a.text.cmp(&b.text))
+            a.piece
+                .start_ticks
+                .cmp(&b.piece.start_ticks)
+                .then_with(|| a.piece.text.cmp(&b.piece.text))
         });
         let start_ticks = index.saturating_mul(self.seg_ticks);
         let segment = SubtitleSegment {
@@ -287,7 +372,7 @@ impl Segmenter {
             start_ticks,
             end_ticks: start_ticks.saturating_add(self.seg_ticks),
             start_pts: open.start_pts.or_else(|| anchor(start_ticks)),
-            cues: open.cues,
+            cues: open.cues.into_iter().map(|stored| stored.piece).collect(),
         };
         self.finalized.push_back(segment);
         while self.finalized.len() > self.window {
@@ -416,6 +501,90 @@ mod tests {
         segmenter.push_cue(&cue(0, secs(10_000), "STUCK"), |_| Some(0));
         segmenter.advance(secs(100), no_anchor);
         assert!(segmenter.open.len() <= segmenter.max_open);
+    }
+
+    fn show(id: u64, start: i64, end: i64, text: &str) -> CaptionEvent {
+        CaptionEvent::Show {
+            id: CueId(id),
+            cue: cue(start, end, text),
+        }
+    }
+
+    fn end(id: u64, at: i64) -> CaptionEvent {
+        CaptionEvent::End {
+            id: CueId(id),
+            end_ticks: at,
+        }
+    }
+
+    fn pieces(segment: &SubtitleSegment) -> Vec<(i64, i64, &str)> {
+        segment
+            .cues
+            .iter()
+            .map(|cue| (cue.start_ticks, cue.end_ticks, cue.text.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn displayed_caption_is_amended_in_open_segments() {
+        let mut segmenter = Segmenter::new(4, 10);
+        segmenter.push_event(&show(1, secs(1), secs(3), "HI"), no_anchor);
+        segmenter.push_event(&end(1, secs(2)), no_anchor);
+        segmenter.advance(secs(10), no_anchor);
+        assert_eq!(
+            pieces(segmenter.segment(0).unwrap()),
+            vec![(secs(1), secs(2), "HI")]
+        );
+    }
+
+    /// A segment that is already published cannot be amended: the stale tail
+    /// stays, but it is bounded by one segment.
+    #[test]
+    fn late_end_leaves_at_most_one_segment_of_stale_text() {
+        let mut segmenter = Segmenter::new(4, 10);
+        segmenter.push_event(&show(1, secs(1), secs(3), "HI"), no_anchor);
+        segmenter.advance(secs(40), no_anchor);
+        let before = pieces(segmenter.segment(0).unwrap());
+        let before: Vec<_> = before
+            .into_iter()
+            .map(|(s, e, t)| (s, e, t.to_string()))
+            .collect();
+        segmenter.push_event(&end(1, secs(2)), no_anchor);
+        let after = pieces(segmenter.segment(0).unwrap());
+        let after: Vec<_> = after
+            .into_iter()
+            .map(|(s, e, t)| (s, e, t.to_string()))
+            .collect();
+        assert_eq!(before, after, "published segments are immutable");
+        let stale = after[0].1 - secs(2);
+        assert!(stale > 0 && stale <= secs(4), "{after:?}");
+    }
+
+    #[test]
+    fn continuation_merges_into_one_piece_without_overlap() {
+        let mut segmenter = Segmenter::new(4, 10);
+        segmenter.push_event(&show(1, 0, secs(1), "HI"), no_anchor);
+        segmenter.push_event(&show(1, secs(1), secs(2), "HI"), no_anchor);
+        segmenter.push_event(&end(1, secs(2)), no_anchor);
+        segmenter.advance(secs(10), no_anchor);
+        // One continuous caption, not two adjacent identical cues.
+        assert_eq!(
+            pieces(segmenter.segment(0).unwrap()),
+            vec![(0, secs(2), "HI")]
+        );
+    }
+
+    #[test]
+    fn identical_overlapping_text_is_stored_once() {
+        let mut segmenter = Segmenter::new(4, 10);
+        // The same caption from 608 and from 708, slightly offset.
+        segmenter.push_event(&show(1, 0, secs(1), "HI"), no_anchor);
+        segmenter.push_event(&show(2, 10, secs(1) + 10, "HI"), no_anchor);
+        segmenter.advance(secs(10), no_anchor);
+        assert_eq!(
+            pieces(segmenter.segment(0).unwrap()),
+            vec![(0, secs(1), "HI")]
+        );
     }
 
     #[test]

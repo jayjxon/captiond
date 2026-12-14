@@ -32,6 +32,7 @@ pub mod ts;
 use std::{
     cmp::Reverse,
     collections::{BinaryHeap, VecDeque},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use h264::CcSink;
@@ -43,6 +44,9 @@ pub const TICKS_PER_SECOND: i64 = 90_000;
 pub const PTS_MASK: u64 = (1 << 33) - 1;
 /// Completed cues kept before the oldest are dropped.
 const MAX_CUES: usize = 512;
+/// How far a displayed caption is provisionally kept on screen before more
+/// caption data is seen. Continuations extend it; an erase clips it.
+pub const PROVISIONAL_TICKS: i64 = TICKS_PER_SECOND;
 
 /// The CEA-608 channel to render.
 #[derive(
@@ -122,6 +126,35 @@ impl CaptionCue {
     pub fn duration_ticks(&self) -> i64 {
         self.end_ticks - self.start_ticks
     }
+}
+
+/// Identity of one displayed caption. Every piece emitted while that caption
+/// stays on screen shares it, so an early end can amend them together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct CueId(pub u64);
+
+/// A display-time caption event.
+///
+/// [`CaptionCue`] is only complete once a caption ends, so it arrives after
+/// the text was shown. These events are emitted as soon as text is visible:
+/// a [`Show`](CaptionEvent::Show) covers the text from its start with a
+/// provisional end, and an [`End`](CaptionEvent::End) finalises it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaptionEvent {
+    /// The caption is visible over `cue`'s range. Its end is provisional: a
+    /// later `Show` with the same id continues it, an `End` clips it.
+    Show { id: CueId, cue: CaptionCue },
+    /// The caption ended at `end_ticks`; anything after it is not displayed.
+    End { id: CueId, end_ticks: i64 },
+}
+
+/// Cues and display-time events produced by one feed.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CaptionOutput {
+    /// Closed captions, suitable for `/vtt` history and legacy consumers.
+    pub cues: Vec<CaptionCue>,
+    /// Display-time events, for consumers that deliver captions live.
+    pub events: Vec<CaptionEvent>,
 }
 
 fn format_timestamp(ticks: i64, vtt: bool) -> String {
@@ -215,41 +248,143 @@ impl PtsClock {
 struct OpenCue {
     start: i64,
     text: String,
+    /// Display-time identity shared by this caption's visible pieces.
+    id: CueId,
+    /// End of the last piece emitted for `id`.
+    event_end: i64,
 }
 
-/// Turns changing visible text into timed cues.
+/// Turns changing visible text into timed cues and display-time events.
 #[derive(Default)]
 struct CueWriter {
     open: Option<OpenCue>,
     done: VecDeque<CaptionCue>,
+    events: Vec<CaptionEvent>,
 }
 
+/// One id space for every writer: 608 and 708 captions (and a reconnected
+/// stream's fresh extractor) must never share an id, or an end would amend
+/// another caption's pieces.
+static NEXT_CUE_ID: AtomicU64 = AtomicU64::new(0);
+
 impl CueWriter {
+    fn alloc_id(&mut self) -> CueId {
+        CueId(NEXT_CUE_ID.fetch_add(1, Ordering::Relaxed))
+    }
+
     /// Reports the text now on screen at `at`.
     ///
     /// Typed text (the new value extends the old one) grows the open cue in
     /// place instead of producing one cue per character; a replacement closes
     /// the old cue and opens a new one.
+    ///
+    /// Closed cues keep that behaviour. Display-time events additionally mark
+    /// the text visible as soon as it appears: a `Show` with a provisional
+    /// end, continued while the text stays, ended when it is erased.
     fn update(&mut self, text: &str, at: i64) {
         let at = at.max(0);
-        match &mut self.open {
-            Some(open) if open.text == text => {}
-            Some(open) if !text.is_empty() && text.starts_with(open.text.as_str()) => {
+        if let Some(open) = &self.open {
+            if open.text == text {
+                self.advance(at);
+                return;
+            }
+            if !text.is_empty() && text.starts_with(open.text.as_str()) {
+                // Typed text: the old text ended at `at`, the longer text
+                // starts there under a fresh id.
+                self.end_open(at);
+                let id = self.alloc_id();
+                let event_end = at.saturating_add(PROVISIONAL_TICKS);
+                let open = self.open.as_mut().expect("an open cue");
                 open.text.clear();
                 open.text.push_str(text);
-            }
-            _ => {
-                if let Some(open) = self.open.take() {
-                    self.finish(open, at);
-                }
-                if !text.is_empty() {
-                    self.open = Some(OpenCue {
-                        start: at,
-                        text: text.to_string(),
-                    });
-                }
+                open.id = id;
+                open.event_end = event_end;
+                let cue = CaptionCue {
+                    start_ticks: at,
+                    end_ticks: event_end,
+                    text: open.text.clone(),
+                };
+                self.events.push(CaptionEvent::Show { id, cue });
+                return;
             }
         }
+        // A replacement or an erase.
+        self.end_open(at);
+        if let Some(open) = self.open.take() {
+            self.finish(open, at);
+        }
+        if !text.is_empty() {
+            let id = self.alloc_id();
+            let event_end = at.saturating_add(PROVISIONAL_TICKS);
+            self.events.push(CaptionEvent::Show {
+                id,
+                cue: CaptionCue {
+                    start_ticks: at,
+                    end_ticks: event_end,
+                    text: text.to_string(),
+                },
+            });
+            self.open = Some(OpenCue {
+                start: at,
+                text: text.to_string(),
+                id,
+                event_end,
+            });
+        }
+    }
+
+    /// Keeps the open caption's provisional end ahead of `at` while it is
+    /// still displayed: one continuation per provisional window, no gap and
+    /// no overlapping text.
+    fn advance(&mut self, at: i64) {
+        let at = at.max(0);
+        let Some(open) = self.open.as_mut() else {
+            return;
+        };
+        if at < open.event_end {
+            return;
+        }
+        let id = open.id;
+        let start = open.event_end;
+        let end = at.saturating_add(PROVISIONAL_TICKS);
+        let text = open.text.clone();
+        open.event_end = end;
+        self.events.push(CaptionEvent::Show {
+            id,
+            cue: CaptionCue {
+                start_ticks: start,
+                end_ticks: end,
+                text,
+            },
+        });
+    }
+
+    /// Ends the open display-time caption at `at`, covering any gap since the
+    /// last piece first so no displayed text is lost.
+    fn end_open(&mut self, at: i64) {
+        let Some(open) = self.open.as_mut() else {
+            return;
+        };
+        let id = open.id;
+        let start = open.event_end;
+        let gap = at > start;
+        let text = if gap {
+            open.text.clone()
+        } else {
+            String::new()
+        };
+        open.event_end = at.max(start);
+        if gap {
+            self.events.push(CaptionEvent::Show {
+                id,
+                cue: CaptionCue {
+                    start_ticks: start,
+                    end_ticks: at,
+                    text,
+                },
+            });
+        }
+        self.events.push(CaptionEvent::End { id, end_ticks: at });
     }
 
     fn finish(&mut self, open: OpenCue, at: i64) {
@@ -284,12 +419,28 @@ impl CueWriter {
             } else {
                 open.start + TICKS_PER_SECOND
             };
+            let id = open.id;
+            if end > open.event_end {
+                self.events.push(CaptionEvent::Show {
+                    id,
+                    cue: CaptionCue {
+                        start_ticks: open.event_end,
+                        end_ticks: end,
+                        text: open.text.clone(),
+                    },
+                });
+            }
+            self.events.push(CaptionEvent::End { id, end_ticks: end });
             self.finish(open, end);
         }
     }
 
     fn drain(&mut self, out: &mut Vec<CaptionCue>) {
         out.extend(self.done.drain(..));
+    }
+
+    fn drain_events(&mut self, out: &mut Vec<CaptionEvent>) {
+        out.append(&mut self.events);
     }
 }
 
@@ -372,6 +523,9 @@ impl h264::CcSink for CcView<'_> {
         if let Some(text) = self.d608.take_display_text(self.channel608) {
             self.writer608.update(text, at);
         }
+        // Even a null pair is a clock tick: keep a displayed caption's
+        // provisional end ahead of it.
+        self.writer608.advance(at);
     }
 
     fn cc_708(&mut self, data: [u8; 2], packet_start: bool, pts: Option<i64>) {
@@ -381,6 +535,7 @@ impl h264::CcSink for CcView<'_> {
         if let Some(text) = self.d708.take_dirty_text() {
             self.writer708.update(text, at);
         }
+        self.writer708.advance(at);
     }
 }
 
@@ -581,6 +736,16 @@ impl Pipeline {
         })
     }
 
+    /// Everything produced since the last call: closed cues and display-time
+    /// events.
+    fn take_output(&mut self) -> CaptionOutput {
+        let cues = self.take_cues();
+        let mut events = Vec::new();
+        self.writer608.drain_events(&mut events);
+        self.writer708.drain_events(&mut events);
+        CaptionOutput { cues, events }
+    }
+
     fn take_cues(&mut self) -> Vec<CaptionCue> {
         let mut from_608 = Vec::new();
         self.writer608.drain(&mut from_608);
@@ -679,21 +844,46 @@ impl CaptionExtractor {
     /// Feeds an arbitrary chunk of MPEG-TS bytes and returns the cues that
     /// completed while doing so.
     pub fn push_ts(&mut self, bytes: &[u8]) -> Vec<CaptionCue> {
+        self.push_ts_output(bytes).cues
+    }
+
+    /// Feeds bytes and returns both closed cues and display-time events.
+    ///
+    /// The events are emitted when a caption appears (with a provisional end)
+    /// and amended as it continues or ends, so a consumer can deliver text
+    /// before the caption is erased. The cues are the same closed captions
+    /// [`push_ts`](Self::push_ts) returns.
+    pub fn push_ts_output(&mut self, bytes: &[u8]) -> CaptionOutput {
         if !self.enabled {
-            return Vec::new();
+            return CaptionOutput::default();
         }
         self.demux.push(bytes, &mut self.pipeline);
-        self.pipeline.take_cues()
+        self.pipeline.take_output()
+    }
+
+    /// Feeds bytes and returns only the display-time events.
+    pub fn push_ts_events(&mut self, bytes: &[u8]) -> Vec<CaptionEvent> {
+        self.push_ts_output(bytes).events
     }
 
     /// End of stream: closes open cues and returns what remains.
     pub fn flush(&mut self) -> Vec<CaptionCue> {
+        self.flush_output().cues
+    }
+
+    /// End of stream: closes open cues and display-time events.
+    pub fn flush_output(&mut self) -> CaptionOutput {
         if !self.enabled {
-            return Vec::new();
+            return CaptionOutput::default();
         }
         self.demux.flush(&mut self.pipeline);
         self.pipeline.finish();
-        self.pipeline.take_cues()
+        self.pipeline.take_output()
+    }
+
+    /// End of stream, display-time events only.
+    pub fn flush_events(&mut self) -> Vec<CaptionEvent> {
+        self.flush_output().events
     }
 
     /// Returns the cues completed so far without closing the open one.
@@ -918,6 +1108,256 @@ mod tests {
         p.writer608.update("HI", 3100);
         p.writer608.update("", 4000);
         assert_eq!(p.take_cues().len(), 2);
+    }
+
+    // ── Display-time events ─────────────────────────────────────────────────
+
+    fn take_events(w: &mut CueWriter) -> Vec<CaptionEvent> {
+        let mut out = Vec::new();
+        w.drain_events(&mut out);
+        out
+    }
+
+    /// Feeds CEA-608 pairs the way the pipeline does: decode, report the
+    /// displayed text, tick the display-time writer.
+    fn feed_608(dec: &mut cea608::Cea608Decoder, w: &mut CueWriter, at: i64, pairs: &[(u8, u8)]) {
+        for &(b1, b2) in pairs {
+            dec.push_pair(1, cea608::with_parity(b1), cea608::with_parity(b2));
+            if let Some(text) = dec.take_display_text(cea608::Channel::Cc1) {
+                w.update(text, at);
+            }
+            w.advance(at);
+        }
+    }
+
+    fn shows(events: &[CaptionEvent]) -> Vec<(i64, i64, &str, CueId)> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                CaptionEvent::Show { id, cue } => {
+                    Some((cue.start_ticks, cue.end_ticks, cue.text.as_str(), *id))
+                }
+                CaptionEvent::End { .. } => None,
+            })
+            .collect()
+    }
+
+    fn ends(events: &[CaptionEvent]) -> Vec<(CueId, i64)> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                CaptionEvent::End { id, end_ticks } => Some((*id, *end_ticks)),
+                CaptionEvent::Show { .. } => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn pop_on_is_shown_on_eoc_and_ended_by_edm() {
+        let mut dec = cea608::Cea608Decoder::new();
+        let mut w = CueWriter::default();
+        feed_608(
+            &mut dec,
+            &mut w,
+            0,
+            &[(0x14, 0x20), (0x14, 0x70), (b'H', b'I')],
+        );
+        assert!(take_events(&mut w).is_empty(), "pop-on text is not visible");
+        feed_608(&mut dec, &mut w, 90_000, &[(0x14, 0x2F)]); // EOC
+        let shown = take_events(&mut w);
+        assert_eq!(
+            shows(&shown),
+            vec![(90_000, 90_000 + PROVISIONAL_TICKS, "HI", shown_id(&shown))]
+        );
+        feed_608(&mut dec, &mut w, 180_000, &[(0x14, 0x2C)]); // EDM
+        let ended = take_events(&mut w);
+        assert_eq!(ends(&ended), vec![(shown_id(&shown), 180_000)]);
+    }
+
+    fn shown_id(events: &[CaptionEvent]) -> CueId {
+        events
+            .iter()
+            .find_map(|event| match event {
+                CaptionEvent::Show { id, .. } => Some(*id),
+                CaptionEvent::End { .. } => None,
+            })
+            .expect("a show event")
+    }
+
+    #[test]
+    fn paint_on_grows_the_visible_text() {
+        let mut dec = cea608::Cea608Decoder::new();
+        let mut w = CueWriter::default();
+        feed_608(&mut dec, &mut w, 0, &[(0x14, 0x29), (0x14, 0x70)]);
+        assert!(take_events(&mut w).is_empty());
+        feed_608(&mut dec, &mut w, 10_000, &[(b'O', 0)]);
+        let first = take_events(&mut w);
+        assert_eq!(shows(&first)[0].2, "O");
+        feed_608(&mut dec, &mut w, 20_000, &[(b'K', 0)]);
+        let second = take_events(&mut w);
+        // The old text ends where the longer text starts: no gap, no overlap.
+        assert_eq!(ends(&second), vec![(shows(&first)[0].3, 20_000)]);
+        assert_eq!(
+            shows(&second),
+            vec![(
+                20_000,
+                20_000 + PROVISIONAL_TICKS,
+                "OK",
+                shows(&second)[0].3
+            )]
+        );
+        feed_608(&mut dec, &mut w, 30_000, &[(0x14, 0x2C)]); // EDM
+        assert_eq!(
+            ends(&take_events(&mut w)),
+            vec![(shows(&second)[0].3, 30_000)]
+        );
+    }
+
+    #[test]
+    fn roll_up_keeps_every_line() {
+        let mut dec = cea608::Cea608Decoder::new();
+        let mut w = CueWriter::default();
+        feed_608(
+            &mut dec,
+            &mut w,
+            0,
+            &[(0x14, 0x25), (0x14, 0x70), (b'A', b'B')],
+        );
+        let first = take_events(&mut w);
+        assert_eq!(shows(&first)[0].2, "AB");
+        feed_608(&mut dec, &mut w, 10_000, &[(0x14, 0x2D)]); // CR
+        feed_608(&mut dec, &mut w, 20_000, &[(b'C', b'D')]);
+        let grown = take_events(&mut w);
+        assert_eq!(shows(&grown).last().unwrap().2, "AB\nCD");
+        assert_eq!(ends(&grown), vec![(shows(&first)[0].3, 20_000)]);
+    }
+
+    #[test]
+    fn long_caption_is_continued_without_gaps_or_overlap() {
+        let mut w = CueWriter::default();
+        w.update("HI", 0);
+        let first = take_events(&mut w);
+        let id = shown_id(&first);
+        w.advance(PROVISIONAL_TICKS);
+        let continued = take_events(&mut w);
+        assert_eq!(
+            shows(&continued),
+            vec![(PROVISIONAL_TICKS, 2 * PROVISIONAL_TICKS, "HI", id)]
+        );
+        w.advance(PROVISIONAL_TICKS + 10);
+        assert!(take_events(&mut w).is_empty(), "still inside the window");
+        w.update("", 2 * PROVISIONAL_TICKS + 20);
+        let ended = take_events(&mut w);
+        assert_eq!(
+            shows(&ended),
+            vec![(2 * PROVISIONAL_TICKS, 2 * PROVISIONAL_TICKS + 20, "HI", id)]
+        );
+        assert_eq!(ends(&ended), vec![(id, 2 * PROVISIONAL_TICKS + 20)]);
+    }
+
+    #[test]
+    fn early_erase_clips_the_provisional_end() {
+        let mut w = CueWriter::default();
+        w.update("HI", 0);
+        let shown = take_events(&mut w);
+        let id = shown_id(&shown);
+        let provisional = shows(&shown)[0].1;
+        w.update("", 30_000);
+        let ended = take_events(&mut w);
+        assert!(30_000 < provisional);
+        assert_eq!(ends(&ended), vec![(id, 30_000)]);
+    }
+
+    #[test]
+    fn cea708_window_show_and_hide() {
+        let mut dec = cea708::Cea708Decoder::new(1);
+        let mut w = CueWriter::default();
+        let block = [
+            0x98, 0x23, 0x00, 0x00, 0x00, 0x0F, 0x00, b'H', b'I', 0x89,
+            0x01, // DF0 visible, DSW
+        ];
+        let mut payload = vec![(1 << 5) | (block.len() as u8 & 0x1F)];
+        payload.extend_from_slice(&block);
+        if payload.len() % 2 == 0 {
+            payload.push(0);
+        }
+        let size_code = payload.len().div_ceil(2) as u8;
+        let mut bytes = vec![size_code];
+        bytes.extend_from_slice(&payload);
+        for (n, pair) in bytes.chunks(2).enumerate() {
+            dec.push([pair[0], pair[1]], n == 0, 0);
+            if let Some(text) = dec.take_dirty_text() {
+                w.update(text, 0);
+            }
+            w.advance(0);
+        }
+        let shown = take_events(&mut w);
+        assert_eq!(shows(&shown)[0].2, "HI");
+        // HDW window 0.
+        let hide = [0x8A, 0x01];
+        let mut payload = vec![(1 << 5) | (hide.len() as u8 & 0x1F)];
+        payload.extend_from_slice(&hide);
+        if payload.len() % 2 == 0 {
+            payload.push(0);
+        }
+        let size_code = payload.len().div_ceil(2) as u8;
+        let mut bytes = vec![(1 << 6) | size_code];
+        bytes.extend_from_slice(&payload);
+        for (n, pair) in bytes.chunks(2).enumerate() {
+            dec.push([pair[0], pair[1]], n == 0, 90_000);
+            if let Some(text) = dec.take_dirty_text() {
+                w.update(text, 90_000);
+            }
+            w.advance(90_000);
+        }
+        let ended = take_events(&mut w);
+        assert_eq!(ends(&ended), vec![(shows(&shown)[0].3, 90_000)]);
+    }
+
+    #[test]
+    fn push_ts_output_emits_events_at_display_time() {
+        let mut stream = base_stream(false);
+        let mut cc = 0u8;
+        push_stream(
+            &mut stream,
+            VIDEO_PID,
+            &pes(
+                0xE0,
+                90_000,
+                &sei_nal(&caption_triplets(&[
+                    (0x14, 0x20),
+                    (0x14, 0x70),
+                    (b'H', b'I'),
+                ])),
+            ),
+            &mut cc,
+        );
+        push_stream(
+            &mut stream,
+            VIDEO_PID,
+            &pes(0xE0, 180_000, &sei_nal(&caption_triplets(&[(0x14, 0x2F)]))),
+            &mut cc,
+        );
+        push_stream(
+            &mut stream,
+            VIDEO_PID,
+            &pes(0xE0, 270_000, &sei_nal(&caption_triplets(&[(0x14, 0x2C)]))),
+            &mut cc,
+        );
+        let mut extractor = CaptionExtractor::new(enabled());
+        let mut output = extractor.push_ts_output(&stream);
+        let rest = extractor.flush_output();
+        output.cues.extend(rest.cues);
+        output.events.extend(rest.events);
+        assert_eq!(output.cues.len(), 1, "{output:?}");
+        let shown = shows(&output.events);
+        assert_eq!(
+            shown.iter().map(|s| s.2).collect::<Vec<_>>(),
+            vec!["HI"],
+            "{output:?}"
+        );
+        assert_eq!(shown[0].0, 90_000, "shown when EOC displays it");
+        assert_eq!(ends(&output.events), vec![(shown[0].3, 180_000)]);
     }
 
     // ── Synthetic MPEG-TS fixtures ──────────────────────────────────────────

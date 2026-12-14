@@ -785,6 +785,171 @@ async fn hls_subtitle_playlist_advances_and_segments_have_timestamp_maps() {
     assert!(media_sequence(&later) > first_media_sequence);
 }
 
+/// The whole chain without HTTP: TS bytes -> caption-core events -> subtitle
+/// segments -> WebVTT. A caption that is displayed but never erased still
+/// reaches the segment while it is on screen, instead of waiting for an erase
+/// that may never come.
+#[test]
+fn displayed_caption_reaches_webvtt_before_it_is_erased() {
+    use caption_core::{CaptionExtractor, CaptionOptions};
+    use captiond::segmenter::Segmenter;
+
+    let mut stream = Vec::new();
+    stream.extend_from_slice(&ts_packet(PAT_PID, true, 0, &psi_payload(&pat_section())));
+    stream.extend_from_slice(&ts_packet(PMT_PID, true, 0, &psi_payload(&pmt_section())));
+    let mut cc = 0u8;
+    // 0s: RCL, PAC, "HI", EOC: the caption is displayed.
+    push_stream(
+        &mut stream,
+        VIDEO_PID,
+        &pes(
+            0xE0,
+            90_000,
+            &sei_nal(&caption_triplets(&[
+                (0x14, 0x20),
+                (0x14, 0x70),
+                (b'H', b'I'),
+                (0x14, 0x2F),
+            ])),
+        ),
+        &mut cc,
+    );
+
+    // Later video with no caption bytes: the clock moves on, the caption is
+    // still displayed (never erased), and the reorder queue settles.
+    push_stream(
+        &mut stream,
+        VIDEO_PID,
+        &pes(
+            0xE0,
+            9 * 90_000,
+            &sei_nal(&caption_triplets(&[(0x00, 0x00)])),
+        ),
+        &mut cc,
+    );
+
+    let mut extractor = CaptionExtractor::new(CaptionOptions {
+        enabled: true,
+        ..Default::default()
+    });
+    let mut segmenter = Segmenter::new(4, 10);
+    let mut output = extractor.push_ts_output(&stream);
+    let rest = extractor.flush_output();
+    output.events.extend(rest.events);
+    for event in &output.events {
+        segmenter.push_event(event, |_| Some(0));
+    }
+    // No erase: the stream clock simply moves on and segment 0 completes
+    // with the caption covering it.
+    segmenter.advance(8 * 90_000, |_| Some(0));
+    let vtt = segmenter.segment(0).unwrap().to_webvtt();
+    assert!(vtt.contains("00:00:00.000 --> 00:00:04.000\nHI"), "{vtt}");
+
+    // The same caption erased at 3s: the amend clips the provisional end
+    // while the segment is still open.
+    let mut stream = Vec::new();
+    stream.extend_from_slice(&ts_packet(PAT_PID, true, 0, &psi_payload(&pat_section())));
+    stream.extend_from_slice(&ts_packet(PMT_PID, true, 0, &psi_payload(&pmt_section())));
+    let mut cc = 0u8;
+    for (pts, pairs) in [
+        (
+            90_000,
+            &[(0x14, 0x20), (0x14, 0x70), (b'H', b'I'), (0x14, 0x2F)][..],
+        ),
+        (360_000, &[(0x14, 0x2C)][..]),
+    ] {
+        push_stream(
+            &mut stream,
+            VIDEO_PID,
+            &pes(0xE0, pts, &sei_nal(&caption_triplets(pairs))),
+            &mut cc,
+        );
+    }
+    let mut segmenter = Segmenter::new(4, 10);
+    let mut extractor = CaptionExtractor::new(CaptionOptions {
+        enabled: true,
+        ..Default::default()
+    });
+    let mut output = extractor.push_ts_output(&stream);
+    let rest = extractor.flush_output();
+    output.events.extend(rest.events);
+    for event in &output.events {
+        segmenter.push_event(event, |_| Some(0));
+    }
+    segmenter.advance(8 * 90_000, |_| Some(0));
+    let vtt = segmenter.segment(0).unwrap().to_webvtt();
+    assert!(vtt.contains("00:00:00.000 --> 00:00:03.000\nHI"), "{vtt}");
+}
+
+/// A caption shown for longer than the hold-back used to be emitted only at
+/// its erase, by which time the segments it covered were already published:
+/// its text was lost. Displayed pieces are written while the segments are
+/// still open, so every segment gets its share.
+#[test]
+fn long_caption_is_not_lost_to_the_hold_back() {
+    use caption_core::{CaptionExtractor, CaptionOptions};
+    use captiond::segmenter::Segmenter;
+
+    let mut stream = Vec::new();
+    stream.extend_from_slice(&ts_packet(PAT_PID, true, 0, &psi_payload(&pat_section())));
+    stream.extend_from_slice(&ts_packet(PMT_PID, true, 0, &psi_payload(&pmt_section())));
+    let mut cc = 0u8;
+    let mut push = |stream: &mut Vec<u8>, pts: u64, pairs: &[(u8, u8)]| {
+        push_stream(
+            stream,
+            VIDEO_PID,
+            &pes(0xE0, pts, &sei_nal(&caption_triplets(pairs))),
+            &mut cc,
+        );
+    };
+    // 0s: displayed. 1..=9s: still displayed (null pairs keep the clock).
+    push(
+        &mut stream,
+        90_000,
+        &[(0x14, 0x20), (0x14, 0x70), (b'H', b'I'), (0x14, 0x2F)],
+    );
+    for second in 1..=9u64 {
+        push(&mut stream, 90_000 * (second + 1), &[(0, 0)]);
+    }
+    // 10s: erased. Then the clock runs on.
+    push(&mut stream, 90_000 * 11, &[(0x14, 0x2C)]);
+    for second in 11..=12u64 {
+        push(&mut stream, 90_000 * (second + 1), &[(0, 0)]);
+    }
+
+    let mut extractor = CaptionExtractor::new(CaptionOptions {
+        enabled: true,
+        ..Default::default()
+    });
+    let mut output = extractor.push_ts_output(&stream);
+    let rest = extractor.flush_output();
+    output.events.extend(rest.events);
+    let mut segmenter = Segmenter::new(4, 10);
+    for event in &output.events {
+        segmenter.push_event(event, |_| Some(0));
+    }
+    segmenter.advance(16 * 90_000, |_| Some(0));
+    // Segment 0 was published at 8s, before the erase at 10s, and still
+    // carries the caption.
+    let first = segmenter.segment(0).unwrap().to_webvtt();
+    assert!(
+        first.contains("00:00:00.000 --> 00:00:04.000\nHI"),
+        "{first}"
+    );
+    let second = segmenter.segment(1).unwrap().to_webvtt();
+    assert!(
+        second.contains("00:00:04.000 --> 00:00:08.000\nHI"),
+        "{second}"
+    );
+    // Segment 2 was still open when the erase arrived: clipped at 10s, no
+    // text after the caption ended.
+    let third = segmenter.segment(2).unwrap().to_webvtt();
+    assert!(
+        third.contains("00:00:08.000 --> 00:00:10.000\nHI"),
+        "{third}"
+    );
+}
+
 #[tokio::test]
 async fn master_playlist_has_a_subtitle_rendition() {
     let harness = harness().await;
