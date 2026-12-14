@@ -62,6 +62,7 @@ fn offset_cue(cue: CaptionCue, timeline_offset: i64) -> CaptionCue {
         start_ticks: cue.start_ticks.saturating_add(timeline_offset),
         end_ticks: cue.end_ticks.saturating_add(timeline_offset),
         text: cue.text,
+        position: cue.position,
     }
 }
 

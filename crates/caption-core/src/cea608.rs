@@ -10,6 +10,8 @@
 //! Every screen is a fixed 15×32 grid, so the memory use is constant no matter
 //! what the stream sends.
 
+use crate::{CaptionAlign, CaptionPosition};
+
 /// Caption rows on a line-21 screen.
 pub const ROWS: usize = 15;
 /// Caption columns on a line-21 screen.
@@ -219,18 +221,24 @@ impl Cea608Decoder {
     }
 
     /// The displayed text of one channel if it changed since the last call,
-    /// written into a reused buffer. The hot path never allocates twice for
-    /// unchanged captions.
-    pub fn take_display_text(&mut self, channel: Channel) -> Option<&str> {
+    /// written into a reused buffer, with the screen position it occupies.
+    /// The hot path never allocates twice for unchanged captions.
+    pub fn take_display(&mut self, channel: Channel) -> Option<(&str, Option<CaptionPosition>)> {
         let state = &mut self.channels[channel.index()];
         if !std::mem::take(&mut state.dirty) {
             return None;
         }
+        let position = screen_position(&state.displayed);
         let mut buf = std::mem::take(&mut state.text_buf);
         buf.clear();
         write_screen_text(&state.displayed, &mut buf);
         state.text_buf = buf;
-        Some(&state.text_buf)
+        Some((&state.text_buf, position))
+    }
+
+    /// The displayed text of one channel if it changed, without its position.
+    pub fn take_display_text(&mut self, channel: Channel) -> Option<&str> {
+        self.take_display(channel).map(|(text, _)| text)
     }
 
     /// Drops all decode state, keeping counters. Used after a stream
@@ -518,6 +526,32 @@ impl Cea608Decoder {
         }
         self.put_char(channel, c);
     }
+}
+
+/// Where the first visible row of a screen sits: its 1-based row as a
+/// percentage of the screen height, its first non-space column, the columns
+/// left from there, and whether the row looks horizontally centred.
+///
+/// 608 has no explicit alignment code, so a row whose left and right margins
+/// match (within one cell) is reported as centred; everything else is
+/// left-aligned.
+fn screen_position(screen: &Screen) -> Option<CaptionPosition> {
+    let (row_idx, row) = screen
+        .iter()
+        .enumerate()
+        .find(|(_, row)| row.iter().any(|&c| c != ' '))?;
+    let first = row.iter().position(|&c| c != ' ')?;
+    let last = row.iter().rposition(|&c| c != ' ')?;
+    let line_pct = ((row_idx + 1) * 100 / ROWS) as u8;
+    let column_pct = (first * 100 / COLS) as u8;
+    let right_margin = COLS - 1 - last;
+    let align = if first > 0 && first.abs_diff(right_margin) <= 1 {
+        CaptionAlign::Center
+    } else {
+        CaptionAlign::Start
+    };
+    let width_pct = ((COLS - first) * 100 / COLS) as u8;
+    Some(CaptionPosition::new(line_pct, column_pct, width_pct, align))
 }
 
 /// Appends the visible rows of a screen: each row trimmed at its last
@@ -901,6 +935,88 @@ mod tests {
         pair(&mut dec, 2, b'O', b'K');
         assert_eq!(dec.channel_text(Channel::Cc3), "OK");
         assert_eq!(dec.channel_text(Channel::Cc1), "");
+    }
+
+    #[test]
+    fn position_marks_the_bottom_and_top_rows() {
+        let mut dec = Cea608Decoder::new();
+        pair(&mut dec, 1, 0x14, 0x29); // RDC
+        pair(&mut dec, 1, 0x14, 0x70); // PAC row 15, indent 0
+        pair(&mut dec, 1, b'H', b'I');
+        let (text, position) = dec.take_display(Channel::Cc1).unwrap();
+        assert_eq!(text, "HI");
+        let position = position.unwrap();
+        assert_eq!(position.line_pct, 100, "row 15 is the bottom");
+        assert_eq!(position.column_pct, 0);
+        assert_eq!(position.width_pct, 100);
+        assert_eq!(position.align, CaptionAlign::Start);
+
+        pair(&mut dec, 1, 0x14, 0x2C); // EDM
+        pair(&mut dec, 1, 0x11, 0x40); // PAC row 1
+        pair(&mut dec, 1, b'H', b'I');
+        let (_, position) = dec.take_display(Channel::Cc1).unwrap();
+        assert_eq!(position.unwrap().line_pct, 6, "row 1 is near the top");
+    }
+
+    #[test]
+    fn position_maps_indent_to_column() {
+        let mut dec = Cea608Decoder::new();
+        pair(&mut dec, 1, 0x14, 0x29); // RDC
+        pair(&mut dec, 1, 0x14, 0x70); // indent 0
+        pair(&mut dec, 1, b'A', b'B');
+        assert_eq!(
+            dec.take_display(Channel::Cc1)
+                .unwrap()
+                .1
+                .unwrap()
+                .column_pct,
+            0
+        );
+
+        pair(&mut dec, 1, 0x14, 0x2C); // EDM
+        pair(&mut dec, 1, 0x14, 0x7E); // row 15, indent 28
+        pair(&mut dec, 1, b'A', b'B');
+        let position = dec.take_display(Channel::Cc1).unwrap().1.unwrap();
+        assert_eq!(position.column_pct, 87, "28 of 32 columns");
+    }
+
+    #[test]
+    fn position_clamps_the_box_to_the_right_edge() {
+        let mut screen = blank_screen();
+        screen[14][30] = 'X';
+        let position = screen_position(&screen).unwrap();
+        assert_eq!(position.line_pct, 100);
+        assert_eq!(position.column_pct, 93);
+        assert_eq!(position.width_pct, 6);
+        assert!(position.column_pct as u16 + position.width_pct as u16 <= 100);
+    }
+
+    #[test]
+    fn position_follows_the_roll_up_base_row() {
+        let mut dec = Cea608Decoder::new();
+        pair(&mut dec, 1, 0x14, 0x25); // RU2
+        pair(&mut dec, 1, 0x14, 0x70); // PAC row 15
+        pair(&mut dec, 1, b'A', b'B');
+        let before = dec.take_display(Channel::Cc1).unwrap().1.unwrap();
+        assert_eq!(before.line_pct, 100);
+        pair(&mut dec, 1, 0x14, 0x2D); // CR: the window scrolls up
+        pair(&mut dec, 1, b'C', b'D');
+        let after = dec.take_display(Channel::Cc1).unwrap().1.unwrap();
+        assert_eq!(after.line_pct, 93, "the top visible row is now row 14");
+        assert!(after.line_pct < before.line_pct);
+    }
+
+    #[test]
+    fn centred_pac_is_reported_as_centred() {
+        let mut dec = Cea608Decoder::new();
+        pair(&mut dec, 1, 0x14, 0x29); // RDC
+        pair(&mut dec, 1, 0x14, 0x72); // row 15, indent 4
+        for _ in 0..12 {
+            pair(&mut dec, 1, b'A', b'A'); // 24 columns: 4 ..= 27
+        }
+        let position = dec.take_display(Channel::Cc1).unwrap().1.unwrap();
+        assert_eq!(position.column_pct, 12);
+        assert_eq!(position.align, CaptionAlign::Center);
     }
 
     #[test]

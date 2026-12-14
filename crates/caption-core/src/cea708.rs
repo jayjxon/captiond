@@ -11,6 +11,8 @@
 //! Plain text is the output; colours, borders and effects are parsed and kept
 //! on the window but not rendered.
 
+use crate::{CaptionAlign, CaptionPosition};
+
 pub const WINDOWS: usize = 8;
 pub const MAX_ROWS: usize = 15;
 pub const MAX_COLS: usize = 42;
@@ -150,19 +152,81 @@ impl Window {
     /// The window's non-empty lines, joined with `\n`.
     pub fn text(&self) -> String {
         let mut out = String::new();
-        for row in self.text.iter().take(self.rows()) {
-            let line: String = row[..self.columns()].iter().collect();
-            let line = line.trim_end();
-            if line.is_empty() {
-                continue;
-            }
-            if !out.is_empty() {
-                out.push('\n');
-            }
-            out.push_str(line);
-        }
+        self.write_text(&mut out);
         out
     }
+
+    /// Appends the window's non-empty lines to `out`, without allocating.
+    fn write_text(&self, out: &mut String) {
+        let mut first_line = true;
+        for row in self.text.iter().take(self.rows()) {
+            let Some(last) = row[..self.columns()].iter().rposition(|&c| c != ' ') else {
+                continue;
+            };
+            if !first_line {
+                out.push('\n');
+            }
+            out.extend(row[..=last].iter());
+            first_line = false;
+        }
+    }
+
+    /// Where this window is displayed, from its anchor and justification.
+    ///
+    /// The anchor is already a percentage of the screen. Justification picks
+    /// the WebVTT alignment and the box width (full spans to the right edge),
+    /// and SetPenLocation refines the column of a left-justified window.
+    /// Anchors outside 0–100 carry no usable position.
+    pub fn position(&self) -> Option<CaptionPosition> {
+        if !self.defined || !self.visible {
+            return None;
+        }
+        if self.anchor_vertical > 100 || self.anchor_horizontal > 100 {
+            return None;
+        }
+        let justify = self.justify & 0x03;
+        let align = match justify {
+            1 => CaptionAlign::Center,
+            2 => CaptionAlign::End,
+            _ => CaptionAlign::Start,
+        };
+        let width_pct = if justify == 3 {
+            100 - self.anchor_horizontal
+        } else {
+            (self.columns() as u32 * 100 / MAX_COLS as u32) as u8
+        };
+        // SetPenLocation places the text inside the window: a left-justified
+        // window starts where its first written column does.
+        let pen_offset = if justify == 0 {
+            let first_col = self
+                .text
+                .iter()
+                .take(self.rows())
+                .find_map(|row| row[..self.columns()].iter().position(|&c| c != ' '))
+                .unwrap_or(0);
+            (first_col as u32 * 100 / MAX_COLS as u32) as u8
+        } else {
+            0
+        };
+        let column_pct = self.anchor_horizontal.saturating_add(pen_offset);
+        Some(CaptionPosition::new(
+            self.anchor_vertical,
+            column_pct,
+            width_pct,
+            align,
+        ))
+    }
+}
+
+/// One visible window's text and position, reused across reads.
+#[derive(Default)]
+pub struct VisibleCaption {
+    /// Window id (0–7).
+    pub window: u8,
+    /// The window's text, lines joined with `\n`.
+    pub text: String,
+    /// Where the window is displayed, when its anchor is usable.
+    pub position: Option<CaptionPosition>,
 }
 
 /// One caption service: eight windows, the current pen target and the
@@ -178,6 +242,8 @@ struct Service {
     dirty: bool,
     /// Reused buffer for the visible text.
     text_buf: String,
+    /// Reused per-window captions (text and position), in window-id order.
+    captions: Vec<VisibleCaption>,
 }
 
 impl Default for Service {
@@ -188,6 +254,7 @@ impl Default for Service {
             delay_until: None,
             dirty: false,
             text_buf: String::new(),
+            captions: Vec::new(),
         }
     }
 }
@@ -255,6 +322,31 @@ impl Service {
         let mut buf = String::new();
         self.write_visible_text(&mut buf);
         buf
+    }
+
+    /// Refreshes the per-window captions, in window-id order: one caption per
+    /// visible window that has text, each with its own position. Buffers are
+    /// reused, so a repeated read does not allocate.
+    fn collect_visible_captions(&mut self) {
+        let mut count = 0;
+        for (id, window) in self.windows.iter().enumerate() {
+            if !window.defined || !window.visible {
+                continue;
+            }
+            if count == self.captions.len() {
+                self.captions.push(VisibleCaption::default());
+            }
+            let caption = &mut self.captions[count];
+            caption.window = id as u8;
+            caption.text.clear();
+            window.write_text(&mut caption.text);
+            if caption.text.is_empty() {
+                continue;
+            }
+            caption.position = window.position();
+            count += 1;
+        }
+        self.captions.truncate(count);
     }
 
     /// Appends the visible window text, ordered by anchor position.
@@ -376,6 +468,16 @@ impl Cea708Decoder {
         self.service.write_visible_text(&mut buf);
         self.service.text_buf = buf;
         Some(&self.service.text_buf)
+    }
+
+    /// One caption per visible window if anything changed since the last call,
+    /// in window-id order, each with its own text and position.
+    pub fn take_dirty_captions(&mut self) -> Option<&[VisibleCaption]> {
+        if !std::mem::take(&mut self.service.dirty) {
+            return None;
+        }
+        self.service.collect_visible_captions();
+        Some(&self.service.captions)
     }
 
     /// Drops all decode state, keeping counters. Used after a stream
@@ -1011,5 +1113,77 @@ mod tests {
             ],
         );
         assert!(dec.visible_text().is_empty());
+    }
+
+    #[test]
+    fn window_position_uses_anchor_and_justification() {
+        let mut window = Window {
+            defined: true,
+            visible: true,
+            row_count: 2,
+            column_count: 21,
+            ..Window::default()
+        };
+        let position = window.position().unwrap();
+        assert_eq!((position.line_pct, position.column_pct), (0, 0));
+        assert_eq!(position.align, CaptionAlign::Start);
+        assert_eq!(position.width_pct, 50, "21 of 42 columns");
+
+        window.anchor_vertical = 8;
+        window.anchor_horizontal = 4;
+        let position = window.position().unwrap();
+        assert_eq!((position.line_pct, position.column_pct), (8, 4));
+
+        window.justify = 1;
+        assert_eq!(window.position().unwrap().align, CaptionAlign::Center);
+        window.justify = 2;
+        assert_eq!(window.position().unwrap().align, CaptionAlign::End);
+        window.justify = 3;
+        let position = window.position().unwrap();
+        assert_eq!(position.align, CaptionAlign::Start);
+        assert_eq!(position.width_pct, 96, "full justification spans the width");
+
+        // Out-of-range anchors carry no usable position.
+        window.anchor_horizontal = 200;
+        assert_eq!(window.position(), None);
+    }
+
+    #[test]
+    fn pen_location_refines_the_column() {
+        let mut dec = Cea708Decoder::new(1);
+        feed_block(
+            &mut dec,
+            0,
+            &[
+                0x98, 0x23, 0x00, 0x04, 0x00, 0x29, 0x00, // DF0 anchor 0,4, 42 cols
+                0x92, 0x00, 0x15, // SPL row 0, column 21
+                b'C',
+            ],
+        );
+        let captions = dec.take_dirty_captions().unwrap();
+        let position = captions[0].position.unwrap();
+        assert_eq!(position.column_pct, 54, "4 + 21 of 42 columns");
+        assert_eq!(position.width_pct, 46, "clamped so 54 + 46 == 100");
+    }
+
+    #[test]
+    fn two_visible_windows_are_two_captions_with_their_own_positions() {
+        let mut dec = Cea708Decoder::new(1);
+        feed_block(
+            &mut dec,
+            0,
+            &[
+                0x98, 0x23, 0x00, 0x00, 0x00, 0x0F, 0x00, b'A', b'A', // DF0 at 0,0
+                0x99, 0x23, 0x0A, 0x14, 0x00, 0x0F, 0x00, b'B', b'B', // DF1 at 10,20
+            ],
+        );
+        let captions = dec.take_dirty_captions().unwrap();
+        assert_eq!(captions.len(), 2);
+        assert_eq!((captions[0].window, captions[0].text.as_str()), (0, "AA"));
+        assert_eq!((captions[1].window, captions[1].text.as_str()), (1, "BB"));
+        let first = captions[0].position.unwrap();
+        let second = captions[1].position.unwrap();
+        assert_eq!((second.line_pct, second.column_pct), (10, 20));
+        assert_ne!(first, second);
     }
 }

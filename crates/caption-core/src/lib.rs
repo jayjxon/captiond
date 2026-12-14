@@ -103,6 +103,57 @@ impl Default for CaptionOptions {
     }
 }
 
+/// How a caption is aligned within its box.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CaptionAlign {
+    /// Left-aligned (the default when nothing says otherwise).
+    #[default]
+    Start,
+    Center,
+    End,
+}
+
+impl CaptionAlign {
+    /// The WebVTT `align:` keyword.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CaptionAlign::Start => "start",
+            CaptionAlign::Center => "center",
+            CaptionAlign::End => "end",
+        }
+    }
+}
+
+/// Where a caption sits on screen, in percent of the video rectangle.
+///
+/// The decoders fill this from the CEA-608 screen grid or the CEA-708 window
+/// anchor. Percentages are clamped to `0..=100`, and `column_pct + width_pct`
+/// never exceeds 100, so the values are always valid WebVTT cue settings.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CaptionPosition {
+    /// Top of the caption, as a percentage from the top of the screen.
+    pub line_pct: u8,
+    /// Left edge (or anchor, for centred/right-aligned captions) in percent.
+    pub column_pct: u8,
+    /// Width of the caption box in percent.
+    pub width_pct: u8,
+    pub align: CaptionAlign,
+}
+
+impl CaptionPosition {
+    /// Builds a position, clamping every percentage and keeping the box on
+    /// screen: `column_pct + width_pct <= 100`.
+    pub fn new(line_pct: u8, column_pct: u8, width_pct: u8, align: CaptionAlign) -> Self {
+        let column_pct = column_pct.min(100);
+        Self {
+            line_pct: line_pct.min(100),
+            column_pct,
+            width_pct: width_pct.min(100 - column_pct),
+            align,
+        }
+    }
+}
+
 /// One timed caption.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CaptionCue {
@@ -112,9 +163,27 @@ pub struct CaptionCue {
     pub end_ticks: i64,
     /// The caption text, lines separated by `\n`.
     pub text: String,
+    /// Where the caption is displayed, when the decoder knows.
+    pub position: Option<CaptionPosition>,
 }
 
 impl CaptionCue {
+    /// A cue with no known position: rendered exactly like before positions
+    /// existed.
+    pub fn new(start_ticks: i64, end_ticks: i64, text: impl Into<String>) -> Self {
+        Self {
+            start_ticks,
+            end_ticks,
+            text: text.into(),
+            position: None,
+        }
+    }
+
+    pub fn with_position(mut self, position: Option<CaptionPosition>) -> Self {
+        self.position = position;
+        self
+    }
+
     pub fn start_seconds(&self) -> f64 {
         self.start_ticks as f64 / TICKS_PER_SECOND as f64
     }
@@ -248,16 +317,22 @@ impl PtsClock {
 struct OpenCue {
     start: i64,
     text: String,
+    position: Option<CaptionPosition>,
     /// Display-time identity shared by this caption's visible pieces.
     id: CueId,
     /// End of the last piece emitted for `id`.
     event_end: i64,
 }
 
+/// Captions one writer can show at once: a 608 channel uses one slot, 708 one
+/// per visible window.
+const MAX_OPEN: usize = cea708::WINDOWS;
+
 /// Turns changing visible text into timed cues and display-time events.
 #[derive(Default)]
 struct CueWriter {
-    open: Option<OpenCue>,
+    /// One open caption per slot, keyed by 708 window id (0 for 608).
+    open: [Option<OpenCue>; MAX_OPEN],
     done: VecDeque<CaptionCue>,
     events: Vec<CaptionEvent>,
 }
@@ -272,29 +347,38 @@ impl CueWriter {
         CueId(NEXT_CUE_ID.fetch_add(1, Ordering::Relaxed))
     }
 
-    /// Reports the text now on screen at `at`.
+    /// Reports the text now on screen at `at`, with no position.
+    #[cfg(test)]
+    fn update(&mut self, text: &str, at: i64) {
+        self.update_keyed(0, text, at, None);
+    }
+
+    /// Reports the text now on screen in `key`'s slot at `at`.
     ///
     /// Typed text (the new value extends the old one) grows the open cue in
     /// place instead of producing one cue per character; a replacement closes
-    /// the old cue and opens a new one.
+    /// the old cue and opens a new one. Slots are independent, so two 708
+    /// windows can be visible at once.
     ///
     /// Closed cues keep that behaviour. Display-time events additionally mark
     /// the text visible as soon as it appears: a `Show` with a provisional
     /// end, continued while the text stays, ended when it is erased.
-    fn update(&mut self, text: &str, at: i64) {
+    fn update_keyed(&mut self, key: usize, text: &str, at: i64, position: Option<CaptionPosition>) {
+        let key = key.min(MAX_OPEN - 1);
         let at = at.max(0);
-        if let Some(open) = &self.open {
-            if open.text == text {
-                self.advance(at);
+        if let Some(open) = &self.open[key] {
+            if open.text == text && open.position == position {
+                self.advance_key(key, at);
                 return;
             }
-            if !text.is_empty() && text.starts_with(open.text.as_str()) {
+            if !text.is_empty() && text.starts_with(open.text.as_str()) && open.position == position
+            {
                 // Typed text: the old text ended at `at`, the longer text
                 // starts there under a fresh id.
-                self.end_open(at);
+                self.end_open_key(key, at);
                 let id = self.alloc_id();
                 let event_end = at.saturating_add(PROVISIONAL_TICKS);
-                let open = self.open.as_mut().expect("an open cue");
+                let open = self.open[key].as_mut().expect("an open cue");
                 open.text.clear();
                 open.text.push_str(text);
                 open.id = id;
@@ -303,14 +387,15 @@ impl CueWriter {
                     start_ticks: at,
                     end_ticks: event_end,
                     text: open.text.clone(),
+                    position,
                 };
                 self.events.push(CaptionEvent::Show { id, cue });
                 return;
             }
         }
         // A replacement or an erase.
-        self.end_open(at);
-        if let Some(open) = self.open.take() {
+        self.end_open_key(key, at);
+        if let Some(open) = self.open[key].take() {
             self.finish(open, at);
         }
         if !text.is_empty() {
@@ -322,23 +407,31 @@ impl CueWriter {
                     start_ticks: at,
                     end_ticks: event_end,
                     text: text.to_string(),
+                    position,
                 },
             });
-            self.open = Some(OpenCue {
+            self.open[key] = Some(OpenCue {
                 start: at,
                 text: text.to_string(),
+                position,
                 id,
                 event_end,
             });
         }
     }
 
-    /// Keeps the open caption's provisional end ahead of `at` while it is
+    /// Keeps every open caption's provisional end ahead of `at` while it is
     /// still displayed: one continuation per provisional window, no gap and
     /// no overlapping text.
     fn advance(&mut self, at: i64) {
+        for key in 0..MAX_OPEN {
+            self.advance_key(key, at);
+        }
+    }
+
+    fn advance_key(&mut self, key: usize, at: i64) {
         let at = at.max(0);
-        let Some(open) = self.open.as_mut() else {
+        let Some(open) = self.open[key].as_mut() else {
             return;
         };
         if at < open.event_end {
@@ -348,6 +441,7 @@ impl CueWriter {
         let start = open.event_end;
         let end = at.saturating_add(PROVISIONAL_TICKS);
         let text = open.text.clone();
+        let position = open.position;
         open.event_end = end;
         self.events.push(CaptionEvent::Show {
             id,
@@ -355,14 +449,15 @@ impl CueWriter {
                 start_ticks: start,
                 end_ticks: end,
                 text,
+                position,
             },
         });
     }
 
-    /// Ends the open display-time caption at `at`, covering any gap since the
-    /// last piece first so no displayed text is lost.
-    fn end_open(&mut self, at: i64) {
-        let Some(open) = self.open.as_mut() else {
+    /// Ends the open display-time caption in `key`'s slot at `at`, covering
+    /// any gap since the last piece first so no displayed text is lost.
+    fn end_open_key(&mut self, key: usize, at: i64) {
+        let Some(open) = self.open[key].as_mut() else {
             return;
         };
         let id = open.id;
@@ -373,6 +468,7 @@ impl CueWriter {
         } else {
             String::new()
         };
+        let position = open.position;
         open.event_end = at.max(start);
         if gap {
             self.events.push(CaptionEvent::Show {
@@ -381,6 +477,7 @@ impl CueWriter {
                     start_ticks: start,
                     end_ticks: at,
                     text,
+                    position,
                 },
             });
         }
@@ -395,6 +492,7 @@ impl CueWriter {
         // continues (no gap): a repeated caption later is its own cue.
         if let Some(last) = self.done.back_mut()
             && last.text == open.text
+            && last.position == open.position
             && open.start <= last.end_ticks + 1
         {
             last.end_ticks = last.end_ticks.max(at);
@@ -407,32 +505,42 @@ impl CueWriter {
             start_ticks: open.start,
             end_ticks: at,
             text: open.text,
+            position: open.position,
         });
     }
 
     fn flush(&mut self, at: i64) {
-        if let Some(open) = self.open.take() {
-            // A caption still on screen at end of stream gets one second so it
-            // is not lost to a zero-length cue.
-            let end = if at > open.start {
-                at
-            } else {
-                open.start + TICKS_PER_SECOND
-            };
-            let id = open.id;
-            if end > open.event_end {
-                self.events.push(CaptionEvent::Show {
-                    id,
-                    cue: CaptionCue {
-                        start_ticks: open.event_end,
-                        end_ticks: end,
-                        text: open.text.clone(),
-                    },
-                });
-            }
-            self.events.push(CaptionEvent::End { id, end_ticks: end });
-            self.finish(open, end);
+        for key in 0..MAX_OPEN {
+            self.flush_key(key, at);
         }
+    }
+
+    fn flush_key(&mut self, key: usize, at: i64) {
+        let Some(open) = self.open[key].take() else {
+            return;
+        };
+        // A caption still on screen at end of stream gets one second so it
+        // is not lost to a zero-length cue.
+        let end = if at > open.start {
+            at
+        } else {
+            open.start + TICKS_PER_SECOND
+        };
+        let id = open.id;
+        let position = open.position;
+        if end > open.event_end {
+            self.events.push(CaptionEvent::Show {
+                id,
+                cue: CaptionCue {
+                    start_ticks: open.event_end,
+                    end_ticks: end,
+                    text: open.text.clone(),
+                    position,
+                },
+            });
+        }
+        self.events.push(CaptionEvent::End { id, end_ticks: end });
+        self.finish(open, end);
     }
 
     fn drain(&mut self, out: &mut Vec<CaptionCue>) {
@@ -520,8 +628,8 @@ impl h264::CcSink for CcView<'_> {
     fn cc_608(&mut self, field: u8, b1: u8, b2: u8, pts: Option<i64>) {
         self.d608.push_pair(field, b1, b2);
         let at = pts.unwrap_or(self.fallback_pts);
-        if let Some(text) = self.d608.take_display_text(self.channel608) {
-            self.writer608.update(text, at);
+        if let Some((text, position)) = self.d608.take_display(self.channel608) {
+            self.writer608.update_keyed(0, text, at, position);
         }
         // Even a null pair is a clock tick: keep a displayed caption's
         // provisional end ahead of it.
@@ -532,8 +640,15 @@ impl h264::CcSink for CcView<'_> {
         let now = pts.unwrap_or(self.fallback_pts);
         self.d708.push(data, packet_start, now);
         let at = now + self.d708.delay_ticks();
-        if let Some(text) = self.d708.take_dirty_text() {
-            self.writer708.update(text, at);
+        if let Some(captions) = self.d708.take_dirty_captions() {
+            for caption in captions {
+                self.writer708.update_keyed(
+                    caption.window as usize,
+                    &caption.text,
+                    at,
+                    caption.position,
+                );
+            }
         }
         self.writer708.advance(at);
     }
@@ -768,6 +883,7 @@ impl Pipeline {
             a.start_ticks
                 .cmp(&b.start_ticks)
                 .then_with(|| a.text.cmp(&b.text))
+                .then_with(|| a.position.cmp(&b.position))
         });
         from_608
     }
@@ -951,16 +1067,8 @@ mod tests {
     #[test]
     fn webvtt_and_srt_output() {
         let cues = vec![
-            CaptionCue {
-                start_ticks: 90_000,
-                end_ticks: 180_000,
-                text: "HELLO".into(),
-            },
-            CaptionCue {
-                start_ticks: 180_000,
-                end_ticks: 180_000,
-                text: "EMPTY".into(),
-            },
+            CaptionCue::new(90_000, 180_000, "HELLO"),
+            CaptionCue::new(180_000, 180_000, "EMPTY"),
         ];
         assert_eq!(
             cues_to_webvtt(&cues),
@@ -1000,6 +1108,22 @@ mod tests {
         assert_eq!((out[0].start_ticks, out[0].end_ticks), (0, 50));
         assert_eq!(out[1].text, "TWO");
         assert_eq!((out[1].start_ticks, out[1].end_ticks), (50, 100));
+    }
+
+    #[test]
+    fn cue_writer_keeps_simultaneous_captions_apart() {
+        let mut w = CueWriter::default();
+        let left = CaptionPosition::new(50, 0, 50, CaptionAlign::Start);
+        let right = CaptionPosition::new(50, 50, 50, CaptionAlign::Start);
+        // Two windows showing the same text in different places.
+        w.update_keyed(0, "HI", 0, Some(left));
+        w.update_keyed(1, "HI", 0, Some(right));
+        w.flush(100);
+        let mut out = Vec::new();
+        w.drain(&mut out);
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert_eq!(out[0].position, Some(left));
+        assert_eq!(out[1].position, Some(right));
     }
 
     #[test]
@@ -1314,6 +1438,41 @@ mod tests {
         assert_eq!(ends(&ended), vec![(shows(&shown)[0].3, 90_000)]);
     }
 
+    /// Two visible 708 windows reach the writer as two cues, each carrying its
+    /// own position (the 708 counterpart of the 608 position test).
+    #[test]
+    fn two_708_windows_become_two_positioned_cues() {
+        let mut dec = cea708::Cea708Decoder::new(1);
+        let mut w = CueWriter::default();
+        let block = [
+            0x98, 0x23, 0x00, 0x00, 0x00, 0x0F, 0x00, b'A', b'A', // DF0 at 0,0
+            0x99, 0x23, 0x0A, 0x14, 0x00, 0x0F, 0x00, b'B', b'B', // DF1 at 10,20
+        ];
+        let mut payload = vec![(1 << 5) | (block.len() as u8 & 0x1F)];
+        payload.extend_from_slice(&block);
+        if payload.len() % 2 == 0 {
+            payload.push(0);
+        }
+        let size_code = payload.len().div_ceil(2) as u8;
+        let mut bytes = vec![size_code];
+        bytes.extend_from_slice(&payload);
+        for (n, pair) in bytes.chunks(2).enumerate() {
+            dec.push([pair[0], pair[1]], n == 0, 0);
+            if let Some(captions) = dec.take_dirty_captions() {
+                for caption in captions {
+                    w.update_keyed(caption.window as usize, &caption.text, 0, caption.position);
+                }
+            }
+            w.advance(0);
+        }
+        w.flush(90_000);
+        let mut out = Vec::new();
+        w.drain(&mut out);
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert_eq!((out[0].text.as_str(), out[1].text.as_str()), ("AA", "BB"));
+        assert_ne!(out[0].position, out[1].position);
+    }
+
     #[test]
     fn push_ts_output_emits_events_at_display_time() {
         let mut stream = base_stream(false);
@@ -1544,6 +1703,32 @@ mod tests {
             cues_to_webvtt(&cues),
             "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHI\n\n"
         );
+    }
+
+    #[test]
+    fn end_to_end_608_position_reaches_the_cue() {
+        let mut stream = base_stream(false);
+        let mut cc = 0u8;
+        // 1s: RCL, PAC row 15 indent 4, "AA". 2s: EOC. 3s: EDM.
+        for (pts, pairs) in [
+            (90_000u64, &[(0x14, 0x20), (0x14, 0x72), (b'A', b'A')][..]),
+            (180_000, &[(0x14, 0x2F)][..]),
+            (270_000, &[(0x14, 0x2C)][..]),
+        ] {
+            push_stream(
+                &mut stream,
+                VIDEO_PID,
+                &pes(0xE0, pts, &sei_nal(&caption_triplets(pairs))),
+                &mut cc,
+            );
+        }
+        let cues = extract_captions_from_ts(&stream, enabled());
+        assert_eq!(cues.len(), 1, "{cues:?}");
+        let position = cues[0].position.expect("a position");
+        assert_eq!(position.line_pct, 100, "row 15 is the bottom");
+        assert_eq!(position.column_pct, 12, "indent 4 of 32 columns");
+        assert_eq!(position.width_pct, 87);
+        assert_eq!(position.align, CaptionAlign::Start);
     }
 
     #[test]

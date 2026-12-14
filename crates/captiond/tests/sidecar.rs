@@ -843,7 +843,12 @@ fn displayed_caption_reaches_webvtt_before_it_is_erased() {
     // with the caption covering it.
     segmenter.advance(8 * 90_000, |_| Some(0));
     let vtt = segmenter.segment(0).unwrap().to_webvtt();
-    assert!(vtt.contains("00:00:00.000 --> 00:00:04.000\nHI"), "{vtt}");
+    assert!(
+        vtt.contains(
+            "00:00:00.000 --> 00:00:04.000 line:100% position:0% align:start size:100%\nHI"
+        ),
+        "{vtt}"
+    );
 
     // The same caption erased at 3s: the amend clips the provisional end
     // while the segment is still open.
@@ -878,7 +883,12 @@ fn displayed_caption_reaches_webvtt_before_it_is_erased() {
     }
     segmenter.advance(8 * 90_000, |_| Some(0));
     let vtt = segmenter.segment(0).unwrap().to_webvtt();
-    assert!(vtt.contains("00:00:00.000 --> 00:00:03.000\nHI"), "{vtt}");
+    assert!(
+        vtt.contains(
+            "00:00:00.000 --> 00:00:03.000 line:100% position:0% align:start size:100%\nHI"
+        ),
+        "{vtt}"
+    );
 }
 
 /// A caption shown for longer than the hold-back used to be emitted only at
@@ -933,20 +943,71 @@ fn long_caption_is_not_lost_to_the_hold_back() {
     // carries the caption.
     let first = segmenter.segment(0).unwrap().to_webvtt();
     assert!(
-        first.contains("00:00:00.000 --> 00:00:04.000\nHI"),
+        first.contains(
+            "00:00:00.000 --> 00:00:04.000 line:100% position:0% align:start size:100%\nHI"
+        ),
         "{first}"
     );
     let second = segmenter.segment(1).unwrap().to_webvtt();
     assert!(
-        second.contains("00:00:04.000 --> 00:00:08.000\nHI"),
+        second.contains(
+            "00:00:04.000 --> 00:00:08.000 line:100% position:0% align:start size:100%\nHI"
+        ),
         "{second}"
     );
     // Segment 2 was still open when the erase arrived: clipped at 10s, no
     // text after the caption ended.
     let third = segmenter.segment(2).unwrap().to_webvtt();
     assert!(
-        third.contains("00:00:08.000 --> 00:00:10.000\nHI"),
+        third.contains(
+            "00:00:08.000 --> 00:00:10.000 line:100% position:0% align:start size:100%\nHI"
+        ),
         "{third}"
+    );
+}
+
+/// TS -> extractor -> segmenter -> WebVTT: a caption's placement survives
+/// the whole chain as WebVTT cue settings.
+#[test]
+fn positioned_caption_reaches_the_webvtt_segment() {
+    use caption_core::{CaptionExtractor, CaptionOptions};
+    use captiond::segmenter::Segmenter;
+
+    let mut stream = Vec::new();
+    stream.extend_from_slice(&ts_packet(PAT_PID, true, 0, &psi_payload(&pat_section())));
+    stream.extend_from_slice(&ts_packet(PMT_PID, true, 0, &psi_payload(&pmt_section())));
+    let mut cc = 0u8;
+    for (pts, pairs) in [
+        (90_000u64, &[(0x14, 0x20), (0x14, 0x70), (b'H', b'I')][..]),
+        (180_000, &[(0x14, 0x2F)][..]), // EOC: displayed on row 15
+        (270_000, &[(0x14, 0x2C)][..]), // EDM
+    ] {
+        push_stream(
+            &mut stream,
+            VIDEO_PID,
+            &pes(0xE0, pts, &sei_nal(&caption_triplets(pairs))),
+            &mut cc,
+        );
+    }
+
+    let mut extractor = CaptionExtractor::new(CaptionOptions {
+        enabled: true,
+        ..Default::default()
+    });
+    let mut output = extractor.push_ts_output(&stream);
+    let rest = extractor.flush_output();
+    output.events.extend(rest.events);
+    let mut segmenter = Segmenter::new(4, 10);
+    for event in &output.events {
+        segmenter.push_event(event, |_| Some(0));
+    }
+    segmenter.advance(8 * 90_000, |_| Some(0));
+    let vtt = segmenter.segment(0).unwrap().to_webvtt();
+    assert!(
+        vtt.contains(
+            "00:00:01.000 --> 00:00:02.000 line:100% position:0% align:start size:100%\nHI"
+        ),
+        "{vtt}"
     );
 }
 

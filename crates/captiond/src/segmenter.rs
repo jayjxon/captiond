@@ -20,7 +20,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use caption_core::{CaptionCue, CaptionEvent, CueId};
+use caption_core::{CaptionCue, CaptionEvent, CaptionPosition, CueId};
 
 pub const TICKS_PER_SECOND: i64 = 90_000;
 
@@ -40,12 +40,43 @@ pub fn cue_block(cue: &CaptionCue) -> String {
     if cue.end_ticks <= cue.start_ticks || cue.text.is_empty() {
         return String::new();
     }
-    format!(
-        "{} --> {}\n{}\n\n",
-        format_vtt_timestamp(cue.start_ticks),
-        format_vtt_timestamp(cue.end_ticks),
-        cue.text
-    )
+    let mut out = String::new();
+    write_cue(
+        &mut out,
+        cue.start_ticks,
+        cue.end_ticks,
+        &cue.text,
+        cue.position,
+    );
+    out
+}
+
+/// Writes one WebVTT cue into `out`. A known position becomes cue settings on
+/// the timestamp line; without one the output is exactly the plain form.
+fn write_cue(
+    out: &mut String,
+    start_ticks: i64,
+    end_ticks: i64,
+    text: &str,
+    position: Option<CaptionPosition>,
+) {
+    out.push_str(&format_vtt_timestamp(start_ticks));
+    out.push_str(" --> ");
+    out.push_str(&format_vtt_timestamp(end_ticks));
+    if let Some(position) = position {
+        use std::fmt::Write;
+        let _ = write!(
+            out,
+            " line:{}% position:{}% align:{} size:{}%",
+            position.line_pct,
+            position.column_pct,
+            position.align.as_str(),
+            position.width_pct,
+        );
+    }
+    out.push('\n');
+    out.push_str(text);
+    out.push_str("\n\n");
 }
 
 fn format_vtt_timestamp(ticks: i64) -> String {
@@ -77,6 +108,7 @@ pub struct CuePiece {
     pub start_ticks: i64,
     pub end_ticks: i64,
     pub text: String,
+    pub position: Option<CaptionPosition>,
 }
 
 /// One finished subtitle segment.
@@ -111,12 +143,13 @@ impl SubtitleSegment {
             if cue.end_ticks <= cue.start_ticks || cue.text.is_empty() {
                 continue;
             }
-            out.push_str(&format!(
-                "{} --> {}\n{}\n\n",
-                format_vtt_timestamp(cue.start_ticks),
-                format_vtt_timestamp(cue.end_ticks),
-                cue.text
-            ));
+            write_cue(
+                &mut out,
+                cue.start_ticks,
+                cue.end_ticks,
+                &cue.text,
+                cue.position,
+            );
         }
         out
     }
@@ -145,6 +178,7 @@ impl OpenSegment {
         if let Some(existing) = self.cues.iter_mut().find(|existing| {
             existing.id == id
                 && existing.piece.text == piece.text
+                && existing.piece.position == piece.position
                 && existing.piece.end_ticks == piece.start_ticks
         }) {
             existing.piece.end_ticks = piece.end_ticks;
@@ -155,6 +189,7 @@ impl OpenSegment {
         }
         let duplicate = self.cues.iter().any(|existing| {
             existing.piece.text == piece.text
+                && existing.piece.position == piece.position
                 && piece.start_ticks < existing.piece.end_ticks
                 && existing.piece.start_ticks < piece.end_ticks
         });
@@ -291,6 +326,7 @@ impl Segmenter {
                         start_ticks: piece_start,
                         end_ticks: piece_end,
                         text: cue.text.clone(),
+                        position: cue.position,
                     },
                 );
             }
@@ -365,6 +401,7 @@ impl Segmenter {
                 .start_ticks
                 .cmp(&b.piece.start_ticks)
                 .then_with(|| a.piece.text.cmp(&b.piece.text))
+                .then_with(|| a.piece.position.cmp(&b.piece.position))
         });
         let start_ticks = index.saturating_mul(self.seg_ticks);
         let segment = SubtitleSegment {
@@ -386,11 +423,11 @@ mod tests {
     use super::*;
 
     fn cue(start: i64, end: i64, text: &str) -> CaptionCue {
-        CaptionCue {
-            start_ticks: start,
-            end_ticks: end,
-            text: text.into(),
-        }
+        CaptionCue::new(start, end, text)
+    }
+
+    fn positioned(start: i64, end: i64, text: &str, position: CaptionPosition) -> CaptionCue {
+        CaptionCue::new(start, end, text).with_position(Some(position))
     }
 
     fn secs(value: i64) -> i64 {
@@ -453,6 +490,35 @@ mod tests {
     }
 
     #[test]
+    fn cue_block_renders_position_as_settings() {
+        let position = CaptionPosition::new(100, 25, 75, caption_core::CaptionAlign::Center);
+        assert_eq!(
+            cue_block(&positioned(secs(1), secs(2), "HI", position)),
+            "00:00:01.000 --> 00:00:02.000 line:100% position:25% align:center size:75%\nHI\n\n"
+        );
+    }
+
+    #[test]
+    fn cue_block_without_position_is_unchanged() {
+        assert_eq!(
+            cue_block(&cue(secs(1), secs(2), "HI")),
+            "00:00:01.000 --> 00:00:02.000\nHI\n\n"
+        );
+    }
+
+    #[test]
+    fn position_is_clamped_to_the_screen() {
+        let position = CaptionPosition::new(250, 90, 90, caption_core::CaptionAlign::End);
+        assert_eq!(position.line_pct, 100);
+        assert_eq!(position.column_pct, 90);
+        assert_eq!(position.width_pct, 10);
+        assert_eq!(
+            cue_block(&positioned(0, secs(1), "X", position)),
+            "00:00:00.000 --> 00:00:01.000 line:100% position:90% align:end size:10%\nX\n\n"
+        );
+    }
+
+    #[test]
     fn webvtt_is_anchored_on_the_segment_start() {
         let mut segmenter = Segmenter::new(4, 10);
         segmenter.push_cue(&cue(secs(8), secs(9), "ONE"), |ticks| {
@@ -507,6 +573,19 @@ mod tests {
         CaptionEvent::Show {
             id: CueId(id),
             cue: cue(start, end, text),
+        }
+    }
+
+    fn show_at(
+        id: u64,
+        start: i64,
+        end: i64,
+        text: &str,
+        position: CaptionPosition,
+    ) -> CaptionEvent {
+        CaptionEvent::Show {
+            id: CueId(id),
+            cue: positioned(start, end, text, position),
         }
     }
 
@@ -585,6 +664,20 @@ mod tests {
             pieces(segmenter.segment(0).unwrap()),
             vec![(0, secs(1), "HI")]
         );
+    }
+
+    #[test]
+    fn simultaneous_windows_with_the_same_text_are_kept_apart() {
+        let mut segmenter = Segmenter::new(4, 10);
+        let left = CaptionPosition::new(50, 0, 50, caption_core::CaptionAlign::Start);
+        let right = CaptionPosition::new(50, 50, 50, caption_core::CaptionAlign::Start);
+        segmenter.push_event(&show_at(1, 0, secs(1), "HI", left), no_anchor);
+        segmenter.push_event(&show_at(2, 0, secs(1), "HI", right), no_anchor);
+        segmenter.advance(secs(10), no_anchor);
+        let cues = &segmenter.segment(0).unwrap().cues;
+        assert_eq!(cues.len(), 2, "{cues:?}");
+        assert_eq!(cues[0].position, Some(left));
+        assert_eq!(cues[1].position, Some(right));
     }
 
     #[test]
