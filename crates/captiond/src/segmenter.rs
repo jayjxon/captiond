@@ -21,8 +21,10 @@ use caption_core::CaptionCue;
 
 pub const TICKS_PER_SECOND: i64 = 90_000;
 
-/// Segments kept mutable after their end before being published.
-const LAG_SEGMENTS: i64 = 2;
+/// Segments kept mutable after their end before being published. One segment
+/// is enough grace for a cue that closes just past a boundary; two added ~8 s
+/// of lag to the rendition for a rare case.
+const LAG_SEGMENTS: i64 = 1;
 /// Cues kept per segment.
 const MAX_CUES_PER_SEGMENT: usize = 64;
 /// A cue longer than this is clamped; it is a decoder glitch, not a caption.
@@ -349,8 +351,8 @@ mod tests {
         let mut segmenter = Segmenter::new(4, 3);
         segmenter.advance(secs(60), no_anchor);
         let seqs: Vec<_> = segmenter.segments().map(|segment| segment.seq).collect();
-        assert_eq!(seqs, vec![10, 11, 12]);
-        assert_eq!(segmenter.first_seq(), Some(10));
+        assert_eq!(seqs, vec![11, 12, 13]);
+        assert_eq!(segmenter.first_seq(), Some(11));
     }
 
     #[test]
@@ -361,7 +363,7 @@ mod tests {
         assert!(first.contains("#EXT-X-MEDIA-SEQUENCE:0"));
         segmenter.advance(secs(40), no_anchor);
         let later = segmenter.playlist();
-        assert!(later.contains("#EXT-X-MEDIA-SEQUENCE:5"), "{later}");
+        assert!(later.contains("#EXT-X-MEDIA-SEQUENCE:6"), "{later}");
         assert!(later.contains("#EXT-X-TARGETDURATION:4"));
     }
 
