@@ -31,7 +31,7 @@ pub mod ts;
 
 use std::{
     cmp::Reverse,
-    collections::{BinaryHeap, VecDeque},
+    collections::{BinaryHeap, HashSet, VecDeque},
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -728,6 +728,46 @@ struct Pipeline {
     pts_offset: i64,
 }
 
+/// Drops 708 display events that duplicate a kept 608 event: same text
+/// overlapping within half a second, mirroring the fold in
+/// `Pipeline::take_cues`. Position is ignored, so a caption carried by
+/// both standards at different placements is still folded; repeated
+/// captions within the 708 writer itself are untouched (simultaneous
+/// windows stay apart in the segmenter). A dropped `Show`'s `End` goes
+/// with it; ids are one global space (`NEXT_CUE_ID`), so no kept
+/// caption can be clipped by a dropped end.
+fn fold_duplicate_708_events(
+    kept: &[CaptionEvent],
+    events: Vec<CaptionEvent>,
+) -> Vec<CaptionEvent> {
+    let mut dropped: HashSet<CueId> = HashSet::new();
+    for event in &events {
+        let CaptionEvent::Show { id, cue } = event else {
+            continue;
+        };
+        let duplicate = kept.iter().any(|kept| {
+            let CaptionEvent::Show { cue: kept_cue, .. } = kept else {
+                return false;
+            };
+            kept_cue.text == cue.text
+                && cue.start_ticks <= kept_cue.end_ticks + TICKS_PER_SECOND / 2
+                && kept_cue.start_ticks <= cue.end_ticks + TICKS_PER_SECOND / 2
+        });
+        if duplicate {
+            dropped.insert(*id);
+        }
+    }
+    events
+        .into_iter()
+        .filter(|event| {
+            let id = match event {
+                CaptionEvent::Show { id, .. } | CaptionEvent::End { id, .. } => id,
+            };
+            !dropped.contains(id)
+        })
+        .collect()
+}
+
 /// A backward PES PTS step larger than this is a discontinuity (channel
 /// change, encoder restart), not B-frame reordering.
 const DISCONTINUITY_BACKWARD_TICKS: i64 = 45_000;
@@ -857,7 +897,15 @@ impl Pipeline {
         let cues = self.take_cues();
         let mut events = Vec::new();
         self.writer608.drain_events(&mut events);
-        self.writer708.drain_events(&mut events);
+        let mut events708 = Vec::new();
+        self.writer708.drain_events(&mut events708);
+        // Display-time events feed the HLS segmenter, whose own dedup
+        // keys on position (so simultaneous windows stay apart) — fold
+        // cross-standard duplicates here first, as `take_cues` does.
+        // Without this, a caption carried by both 608 and 708 at
+        // different placements is emitted twice at lag 0 and clients
+        // that ignore line positioning overprint the copies.
+        events.extend(fold_duplicate_708_events(&events, events708));
         CaptionOutput { cues, events }
     }
 
@@ -1390,6 +1438,47 @@ mod tests {
         let ended = take_events(&mut w);
         assert!(30_000 < provisional);
         assert_eq!(ends(&ended), vec![(id, 30_000)]);
+    }
+
+    /// The same caption carried by 608 (bottom-row placement) and by
+    /// 708 (window placement) at the same time must reach the segmenter
+    /// once: clients that ignore `line:` positioning would otherwise
+    /// overprint the two copies. A different caption, and the same
+    /// caption later, are not duplicates.
+    #[test]
+    fn duplicate_708_display_events_fold_into_608() {
+        let at_608 = CaptionPosition::new(93, 6, 93, CaptionAlign::Start);
+        let at_708 = CaptionPosition::new(65, 4, 76, CaptionAlign::Start);
+        let kept = vec![CaptionEvent::Show {
+            id: CueId(1),
+            cue: CaptionCue::new(0, TICKS_PER_SECOND, "HI").with_position(Some(at_608)),
+        }];
+        let events = vec![
+            CaptionEvent::Show {
+                id: CueId(2),
+                cue: CaptionCue::new(0, TICKS_PER_SECOND, "HI").with_position(Some(at_708)),
+            },
+            CaptionEvent::End {
+                id: CueId(2),
+                end_ticks: TICKS_PER_SECOND,
+            },
+            CaptionEvent::Show {
+                id: CueId(3),
+                cue: CaptionCue::new(0, TICKS_PER_SECOND, "BYE"),
+            },
+            CaptionEvent::Show {
+                id: CueId(4),
+                cue: CaptionCue::new(10 * TICKS_PER_SECOND, 11 * TICKS_PER_SECOND, "HI"),
+            },
+        ];
+        let folded = super::fold_duplicate_708_events(&kept, events);
+        let kept_ids: Vec<CueId> = folded
+            .iter()
+            .map(|event| match event {
+                CaptionEvent::Show { id, .. } | CaptionEvent::End { id, .. } => *id,
+            })
+            .collect();
+        assert_eq!(kept_ids, vec![CueId(3), CueId(4)]);
     }
 
     #[test]
