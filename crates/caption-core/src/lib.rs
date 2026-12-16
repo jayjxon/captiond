@@ -47,6 +47,9 @@ const MAX_CUES: usize = 512;
 /// How far a displayed caption is provisionally kept on screen before more
 /// caption data is seen. Continuations extend it; an erase clips it.
 pub const PROVISIONAL_TICKS: i64 = TICKS_PER_SECOND;
+/// How long one word may keep growing before its pieces are emitted anyway:
+/// a slow word must not hold the caption back.
+const WORD_BUILD_TICKS: i64 = TICKS_PER_SECOND;
 
 /// The CEA-608 channel to render.
 #[derive(
@@ -337,6 +340,14 @@ struct CueWriter {
     events: Vec<CaptionEvent>,
 }
 
+/// Whether `new` (which extends `old`) finishes a word: the added text has a
+/// space, or the caption now ends at punctuation.
+fn completes_word(old: &str, new: &str) -> bool {
+    let added = &new[old.len()..];
+    added.chars().any(char::is_whitespace)
+        || new.chars().last().is_some_and(|c| ".,!?;:'\"-".contains(c))
+}
+
 /// One id space for every writer: 608 and 708 captions (and a reconnected
 /// stream's fresh extractor) must never share an id, or an end would amend
 /// another caption's pieces.
@@ -373,6 +384,20 @@ impl CueWriter {
             }
             if !text.is_empty() && text.starts_with(open.text.as_str()) && open.position == position
             {
+                // A paint that only extends the word being typed is not a new
+                // caption piece: grow the open text in place and let the
+                // continuations carry it. Only a completed word (or one that
+                // has been building for too long) starts a fresh piece, so
+                // consumers get word-level updates instead of one per paint.
+                if !completes_word(&open.text, text)
+                    && at.saturating_sub(open.start) < WORD_BUILD_TICKS
+                {
+                    let open = self.open[key].as_mut().expect("an open cue");
+                    open.text.clear();
+                    open.text.push_str(text);
+                    self.advance_key(key, at);
+                    return;
+                }
                 // Typed text: the old text ended at `at`, the longer text
                 // starts there under a fresh id.
                 self.end_open_key(key, at);
@@ -1144,6 +1169,54 @@ mod tests {
     }
 
     #[test]
+    fn cue_writer_emits_word_level_pieces() {
+        let mut w = CueWriter::default();
+        w.update("THE", 0);
+        w.update("THE Q", 10);
+        w.update("THE QU", 20);
+        w.update("THE QUI", 30);
+        w.update("THE QUICK", 40);
+        w.update("THE QUICK ", 50);
+        w.update("THE QUICK B", 60);
+        w.flush(100);
+        let mut out = Vec::new();
+        w.drain(&mut out);
+        // The settled cue still holds the whole screen.
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].text, "THE QUICK B");
+        // But only word boundaries produced display pieces.
+        let shows: Vec<String> = w
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                CaptionEvent::Show { cue, .. } => Some(cue.text.clone()),
+                CaptionEvent::End { .. } => None,
+            })
+            .collect();
+        assert_eq!(
+            shows,
+            vec![
+                "THE".to_string(),
+                "THE Q".to_string(),
+                "THE QUICK ".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn cue_writer_releases_a_word_that_takes_too_long() {
+        let mut w = CueWriter::default();
+        w.update("THE", 0);
+        w.update("THE Q", WORD_BUILD_TICKS);
+        let shows = w
+            .events
+            .iter()
+            .filter(|event| matches!(event, CaptionEvent::Show { .. }))
+            .count();
+        assert_eq!(shows, 2, "{:?}", w.events);
+    }
+
+    #[test]
     fn cue_writer_replaces_captions() {
         let mut w = CueWriter::default();
         w.update("ONE", 0);
@@ -1357,7 +1430,7 @@ mod tests {
     }
 
     #[test]
-    fn paint_on_grows_the_visible_text() {
+    fn paint_on_grows_the_visible_text_without_a_piece_per_character() {
         let mut dec = cea608::Cea608Decoder::new();
         let mut w = CueWriter::default();
         feed_608(&mut dec, &mut w, 0, &[(0x14, 0x29), (0x14, 0x70)]);
@@ -1366,22 +1439,26 @@ mod tests {
         let first = take_events(&mut w);
         assert_eq!(shows(&first)[0].2, "O");
         feed_608(&mut dec, &mut w, 20_000, &[(b'K', 0)]);
+        // Still the same word: the text grows in place, no new piece.
+        assert!(take_events(&mut w).is_empty());
+        feed_608(&mut dec, &mut w, 40_000, &[(b'!', 0)]);
         let second = take_events(&mut w);
-        // The old text ends where the longer text starts: no gap, no overlap.
-        assert_eq!(ends(&second), vec![(shows(&first)[0].3, 20_000)]);
+        // Punctuation completes the word: the old text ends where the longer
+        // text starts, no gap, no overlap.
+        assert_eq!(ends(&second), vec![(shows(&first)[0].3, 40_000)]);
         assert_eq!(
             shows(&second),
             vec![(
-                20_000,
-                20_000 + PROVISIONAL_TICKS,
-                "OK",
+                40_000,
+                40_000 + PROVISIONAL_TICKS,
+                "OK!",
                 shows(&second)[0].3
             )]
         );
-        feed_608(&mut dec, &mut w, 30_000, &[(0x14, 0x2C)]); // EDM
+        feed_608(&mut dec, &mut w, 50_000, &[(0x14, 0x2C)]); // EDM
         assert_eq!(
             ends(&take_events(&mut w)),
-            vec![(shows(&second)[0].3, 30_000)]
+            vec![(shows(&second)[0].3, 50_000)]
         );
     }
 
