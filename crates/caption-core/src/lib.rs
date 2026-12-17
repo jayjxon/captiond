@@ -817,7 +817,7 @@ fn fold_duplicate_708_events(
             let id = match event {
                 CaptionEvent::Show { id, .. } | CaptionEvent::End { id, .. } => id,
             };
-            !dropped.contains(&id)
+            !dropped.contains(id)
         })
         .collect()
 }
