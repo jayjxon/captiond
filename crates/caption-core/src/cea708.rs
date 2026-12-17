@@ -324,29 +324,30 @@ impl Service {
         buf
     }
 
-    /// Refreshes the per-window captions, in window-id order: one caption per
-    /// visible window that has text, each with its own position. Buffers are
-    /// reused, so a repeated read does not allocate.
+    /// Refreshes the per-window captions. Buffers are reused, so a repeated
+    /// read does not allocate.
+    ///
+    /// One caption per window slot, in window-id order. A window that is not
+    /// visible (never shown, cleared, hidden, deleted or reset) is reported
+    /// with empty text: the consumer keys on the window id, so that empty
+    /// entry is how it learns the text it was showing has gone away. Skipping
+    /// those slots left every stale window's cue open forever, re-emitting it
+    /// into every later segment.
     fn collect_visible_captions(&mut self) {
-        let mut count = 0;
         for (id, window) in self.windows.iter().enumerate() {
-            if !window.defined || !window.visible {
-                continue;
-            }
-            if count == self.captions.len() {
+            if id == self.captions.len() {
                 self.captions.push(VisibleCaption::default());
             }
-            let caption = &mut self.captions[count];
+            let caption = &mut self.captions[id];
             caption.window = id as u8;
             caption.text.clear();
-            window.write_text(&mut caption.text);
-            if caption.text.is_empty() {
-                continue;
+            caption.position = None;
+            if window.defined && window.visible {
+                window.write_text(&mut caption.text);
+                caption.position = window.position();
             }
-            caption.position = window.position();
-            count += 1;
         }
-        self.captions.truncate(count);
+        self.captions.truncate(WINDOWS);
     }
 
     /// Appends the visible window text, ordered by anchor position.
@@ -1167,6 +1168,23 @@ mod tests {
     }
 
     #[test]
+    fn hidden_window_reports_its_text_gone() {
+        let mut dec = Cea708Decoder::new(1);
+        feed_block(
+            &mut dec,
+            0,
+            &[0x98, 0x23, 0x00, 0x00, 0x00, 0x0F, 0x00, b'H', b'I'],
+        );
+        assert_eq!(dec.take_dirty_captions().unwrap()[0].text, "HI");
+        // HDW window 0: the text is no longer displayed, and the empty entry is
+        // how a consumer keyed on the window id learns to end its cue.
+        feed_block_at(&mut dec, 1, &[0x8A, 0x01], 90_000);
+        let captions = dec.take_dirty_captions().unwrap();
+        assert_eq!(captions[0].text, "");
+        assert_eq!(captions[0].window, 0);
+    }
+
+    #[test]
     fn two_visible_windows_are_two_captions_with_their_own_positions() {
         let mut dec = Cea708Decoder::new(1);
         feed_block(
@@ -1178,9 +1196,13 @@ mod tests {
             ],
         );
         let captions = dec.take_dirty_captions().unwrap();
-        assert_eq!(captions.len(), 2);
+        assert_eq!(captions.len(), WINDOWS, "one slot per window");
         assert_eq!((captions[0].window, captions[0].text.as_str()), (0, "AA"));
         assert_eq!((captions[1].window, captions[1].text.as_str()), (1, "BB"));
+        assert!(
+            captions[2..].iter().all(|caption| caption.text.is_empty()),
+            "undefined windows report empty text"
+        );
         let first = captions[0].position.unwrap();
         let second = captions[1].position.unwrap();
         assert_eq!((second.line_pct, second.column_pct), (10, 20));

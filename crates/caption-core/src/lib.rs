@@ -751,19 +751,49 @@ struct Pipeline {
     /// Added to clock ticks after a backward PTS jump, so cue time keeps
     /// advancing instead of freezing.
     pts_offset: i64,
+    /// Recent 608 display events, kept across batches so a 708 copy of the
+    /// same caption that arrives in a later batch is still folded into it.
+    recent_608: Vec<CaptionEvent>,
 }
 
-/// Drops 708 display events that duplicate a kept 608 event: same text
-/// overlapping within half a second, mirroring the fold in
-/// `Pipeline::take_cues`. Position is ignored, so a caption carried by
-/// both standards at different placements is still folded; repeated
-/// captions within the 708 writer itself are untouched (simultaneous
-/// windows stay apart in the segmenter). A dropped `Show`'s `End` goes
-/// with it; ids are one global space (`NEXT_CUE_ID`), so no kept
+/// Drops 708 display events that duplicate a 608 event: the same caption
+/// ([`same_caption`]), starting within `tolerance` ticks. Position is ignored,
+/// so a caption carried by both standards at different placements is still
+/// folded; repeated captions within the 708 writer itself are untouched
+/// (simultaneous windows stay apart in the segmenter). A dropped `Show`'s
+/// `End` goes with it; ids are one global space (`NEXT_CUE_ID`), so no kept
 /// caption can be clipped by a dropped end.
+///
+/// `kept` is not just this batch: the 708 copy of a caption often arrives in
+/// a later push than the 608 one, so the caller passes the recent 608 events
+/// too. Without that, both copies of every caption survived and a player
+/// showed the same line twice, once at the 608 position and once at the 708
+/// window's.
+/// Whether two renderings of one caption are the same text: equal, or one
+/// still being typed into the other. 608 paints a line a word at a time while
+/// 708 replaces the whole window at once, so at any instant one copy is a
+/// prefix of the other. Whitespace is ignored because the two standards
+/// indent differently.
+fn same_caption(a: &str, b: &str) -> bool {
+    fn words(text: &str) -> String {
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+    let (a, b) = (words(a), words(b));
+    if a == b {
+        return true;
+    }
+    let (short, long) = if a.len() <= b.len() {
+        (&a, &b)
+    } else {
+        (&b, &a)
+    };
+    short.len() >= 2 && long.starts_with(short.as_str())
+}
+
 fn fold_duplicate_708_events(
     kept: &[CaptionEvent],
     events: Vec<CaptionEvent>,
+    tolerance: i64,
 ) -> Vec<CaptionEvent> {
     let mut dropped: HashSet<CueId> = HashSet::new();
     for event in &events {
@@ -774,9 +804,8 @@ fn fold_duplicate_708_events(
             let CaptionEvent::Show { cue: kept_cue, .. } = kept else {
                 return false;
             };
-            kept_cue.text == cue.text
-                && cue.start_ticks <= kept_cue.end_ticks + TICKS_PER_SECOND / 2
-                && kept_cue.start_ticks <= cue.end_ticks + TICKS_PER_SECOND / 2
+            same_caption(&kept_cue.text, &cue.text)
+                && (cue.start_ticks - kept_cue.start_ticks).abs() <= tolerance
         });
         if duplicate {
             dropped.insert(*id);
@@ -788,11 +817,16 @@ fn fold_duplicate_708_events(
             let id = match event {
                 CaptionEvent::Show { id, .. } | CaptionEvent::End { id, .. } => id,
             };
-            !dropped.contains(id)
+            !dropped.contains(&id)
         })
         .collect()
 }
 
+/// How far apart two copies of one caption may start and still be folded:
+/// the 708 copy can trail the 608 one by a couple of seconds.
+const DUPLICATE_FOLD_TICKS: i64 = 5 * TICKS_PER_SECOND;
+/// Recent 608 display events kept for that fold.
+const FOLD_HISTORY: usize = 256;
 /// A backward PES PTS step larger than this is a discontinuity (channel
 /// change, encoder restart), not B-frame reordering.
 const DISCONTINUITY_BACKWARD_TICKS: i64 = 45_000;
@@ -818,6 +852,7 @@ impl Pipeline {
             pending: BinaryHeap::new(),
             next_seq: 0,
             pts_offset: 0,
+            recent_608: Vec::new(),
         }
     }
 
@@ -845,6 +880,7 @@ impl Pipeline {
         self.h264.reset();
         self.d608.reset();
         self.d708.reset();
+        self.recent_608.clear();
         self.writer608.flush(self.last_pts);
         self.writer708.flush(self.last_pts);
     }
@@ -897,6 +933,17 @@ impl Pipeline {
             }
             self.last_pts = self.last_pts.max(pending.pts);
         }
+        // Keep displayed captions alive on the stream clock, not only when a
+        // caption byte arrives: during a silent stretch nothing extends an
+        // open cue's provisional end, and the segments that cover the stretch
+        // are published (and frozen) while it is still on screen. Advancing to
+        // a point behind the reorder cutoff stays behind every queued pair, so
+        // a later update can never be timestamped before the last one shown.
+        if !force && self.seen_pts {
+            let at = (self.max_pts - REORDER_WINDOW_TICKS - PROVISIONAL_TICKS).max(0);
+            self.writer608.advance(at);
+            self.writer708.advance(at);
+        }
     }
 
     /// Unwraps a PES PTS and keeps caption time monotonic across real
@@ -922,16 +969,44 @@ impl Pipeline {
         let cues = self.take_cues();
         let mut events = Vec::new();
         self.writer608.drain_events(&mut events);
+        self.remember_608(&events);
         let mut events708 = Vec::new();
         self.writer708.drain_events(&mut events708);
         // Display-time events feed the HLS segmenter, whose own dedup
         // keys on position (so simultaneous windows stay apart) — fold
         // cross-standard duplicates here first, as `take_cues` does.
         // Without this, a caption carried by both 608 and 708 at
-        // different placements is emitted twice at lag 0 and clients
-        // that ignore line positioning overprint the copies.
-        events.extend(fold_duplicate_708_events(&events, events708));
+        // different placements is emitted twice and clients that ignore
+        // line positioning overprint the copies.
+        events.extend(fold_duplicate_708_events(
+            &self.recent_608,
+            events708,
+            DUPLICATE_FOLD_TICKS,
+        ));
         CaptionOutput { cues, events }
+    }
+
+    /// Keeps this batch's 608 events for folding later 708 copies, dropping
+    /// the ones no 708 copy can still match.
+    fn remember_608(&mut self, events: &[CaptionEvent]) {
+        self.recent_608.extend(events.iter().cloned());
+        let newest = self
+            .recent_608
+            .iter()
+            .filter_map(|event| match event {
+                CaptionEvent::Show { cue, .. } => Some(cue.start_ticks),
+                CaptionEvent::End { .. } => None,
+            })
+            .max()
+            .unwrap_or(0);
+        self.recent_608.retain(|event| match event {
+            CaptionEvent::Show { cue, .. } => cue.start_ticks + DUPLICATE_FOLD_TICKS >= newest,
+            CaptionEvent::End { end_ticks, .. } => *end_ticks + DUPLICATE_FOLD_TICKS >= newest,
+        });
+        if self.recent_608.len() > FOLD_HISTORY {
+            let excess = self.recent_608.len() - FOLD_HISTORY;
+            self.recent_608.drain(..excess);
+        }
     }
 
     fn take_cues(&mut self) -> Vec<CaptionCue> {
@@ -940,11 +1015,11 @@ impl Pipeline {
         let mut from_708 = Vec::new();
         self.writer708.drain(&mut from_708);
         // Many streams carry the same caption in both 608 and 708; fold a
-        // 708 cue into an overlapping 608 cue with identical text. Repeated
+        // 708 cue into an overlapping 608 cue with the same words. Repeated
         // captions within one decoder are kept apart.
         for cue in from_708 {
             let duplicate = from_608.iter().any(|kept| {
-                kept.text == cue.text
+                same_caption(&kept.text, &cue.text)
                     && cue.start_ticks <= kept.end_ticks + TICKS_PER_SECOND / 2
                     && kept.start_ticks <= cue.end_ticks + TICKS_PER_SECOND / 2
             });
@@ -1548,7 +1623,7 @@ mod tests {
                 cue: CaptionCue::new(10 * TICKS_PER_SECOND, 11 * TICKS_PER_SECOND, "HI"),
             },
         ];
-        let folded = super::fold_duplicate_708_events(&kept, events);
+        let folded = super::fold_duplicate_708_events(&kept, events, TICKS_PER_SECOND);
         let kept_ids: Vec<CueId> = folded
             .iter()
             .map(|event| match event {
@@ -1556,6 +1631,109 @@ mod tests {
             })
             .collect();
         assert_eq!(kept_ids, vec![CueId(3), CueId(4)]);
+    }
+
+    /// A 708 copy that arrives in a later batch than the 608 one is still the
+    /// same caption: folding only within one batch showed every caption twice.
+    #[test]
+    fn a_708_copy_from_a_later_batch_is_folded() {
+        let mut p = Pipeline::new(CaptionOptions::default());
+        p.writer608.update("HI", 0);
+        assert_eq!(shows(&p.take_output().events).len(), 1);
+        p.writer708.update("HI", 2 * TICKS_PER_SECOND);
+        assert!(p.take_output().events.is_empty());
+        // A caption the 608 side never showed is kept.
+        p.writer708.update("BYE", 4 * TICKS_PER_SECOND);
+        assert_eq!(shows(&p.take_output().events).len(), 1);
+    }
+
+    /// No caption bytes arrive during a silent stretch, but the caption is
+    /// still displayed: its provisional end has to follow the video clock, or
+    /// the segment covering the stretch is published without it.
+    #[test]
+    fn a_displayed_caption_is_extended_by_the_video_clock() {
+        let mut p = Pipeline::new(CaptionOptions::default());
+        p.video_pes(
+            &sei_nal(&caption_triplets(&[
+                (0x14, 0x20),
+                (0x14, 0x70),
+                (b'H', b'I'),
+                (0x14, 0x2F),
+            ])),
+            Some(90_000),
+        );
+        p.video_pes(&sei_nal(&[]), Some(90_000 + TICKS_PER_SECOND as u64));
+        let shown = p.take_output();
+        let id = shown_id(&shown.events);
+        let first_end = shows(&shown.events)[0].1;
+        assert_eq!(first_end, PROVISIONAL_TICKS);
+
+        p.video_pes(&sei_nal(&[]), Some(90_000 + 5 * TICKS_PER_SECOND as u64));
+        let extended = p.take_output();
+        let continued: Vec<_> = shows(&extended.events)
+            .into_iter()
+            .filter(|show| show.3 == id)
+            .collect();
+        assert!(!continued.is_empty(), "{:?}", extended.events);
+        assert!(continued.last().unwrap().1 > first_end);
+    }
+
+    /// A 708 copy that arrives in a later batch than its 608 original is
+    /// still the same caption, and must not be shown a second time.
+    #[test]
+    fn a_708_copy_in_a_later_batch_is_folded_into_608() {
+        let mut p = Pipeline::new(CaptionOptions::default());
+        p.writer608.update("HI", 0);
+        let first = p.take_output();
+        assert_eq!(shows(&first.events).len(), 1);
+        p.writer708.update("HI", 2 * TICKS_PER_SECOND);
+        let second = p.take_output();
+        assert!(second.events.is_empty(), "{:?}", second.events);
+        // A different caption is not a duplicate.
+        p.writer708.update("BYE", 60 * TICKS_PER_SECOND);
+        let third = p.take_output();
+        assert_eq!(shows(&third.events).len(), 1, "{:?}", third.events);
+    }
+
+    /// Feeds one DTVCC service block, reporting every window slot to `w`.
+    fn feed_708(dec: &mut cea708::Cea708Decoder, w: &mut CueWriter, at: i64, block: &[u8]) {
+        let mut payload = vec![(1 << 5) | (block.len() as u8 & 0x1F)];
+        payload.extend_from_slice(block);
+        if payload.len() % 2 == 0 {
+            payload.push(0);
+        }
+        let size_code = payload.len().div_ceil(2) as u8;
+        let mut bytes = vec![size_code];
+        bytes.extend_from_slice(&payload);
+        for (n, pair) in bytes.chunks(2).enumerate() {
+            dec.push([pair[0], pair[1]], n == 0, at);
+            if let Some(captions) = dec.take_dirty_captions() {
+                for caption in captions {
+                    w.update_keyed(caption.window as usize, &caption.text, at, caption.position);
+                }
+            }
+            w.advance(at);
+        }
+    }
+
+    /// A window that is hidden no longer displays text, and the consumer has
+    /// to be told: an empty entry for its slot is what ends the cue. Leaving
+    /// it out kept the cue open and re-emitted it into every later segment.
+    #[test]
+    fn hiding_a_708_window_ends_its_cue() {
+        let mut dec = cea708::Cea708Decoder::new(1);
+        let mut w = CueWriter::default();
+        feed_708(
+            &mut dec,
+            &mut w,
+            0,
+            &[0x98, 0x23, 0x00, 0x00, 0x00, 0x0F, 0x00, b'H', b'I'],
+        );
+        let shown = take_events(&mut w);
+        let id = shows(&shown)[0].3;
+        feed_708(&mut dec, &mut w, 90_000, &[0x8A, 0x01]); // HDW window 0
+        let ended = take_events(&mut w);
+        assert_eq!(ends(&ended), vec![(id, 90_000)]);
     }
 
     #[test]
