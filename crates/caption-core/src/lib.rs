@@ -509,6 +509,23 @@ impl CueWriter {
         self.events.push(CaptionEvent::End { id, end_ticks: at });
     }
 
+    /// Whether any slot still displays a caption.
+    fn has_open(&self) -> bool {
+        self.open.iter().any(Option::is_some)
+    }
+
+    /// Ends every open caption at `at`: a consumer that stops sending updates
+    /// for them (a suppressed mirror) must not leave them to be re-emitted by
+    /// the next continuation.
+    fn end_all(&mut self, at: i64) {
+        for key in 0..MAX_OPEN {
+            self.end_open_key(key, at);
+            if let Some(open) = self.open[key].take() {
+                self.finish(open, at);
+            }
+        }
+    }
+
     fn finish(&mut self, open: OpenCue, at: i64) {
         if open.text.is_empty() || at <= open.start {
             return;
@@ -647,6 +664,9 @@ struct CcView<'a> {
     writer708: &'a mut CueWriter,
     channel608: cea608::Channel,
     fallback_pts: i64,
+    /// Newest time a 608 caption was on screen; 708 is a mirror of it while
+    /// this is recent.
+    last_608_activity: &'a mut Option<i64>,
 }
 
 impl h264::CcSink for CcView<'_> {
@@ -659,13 +679,29 @@ impl h264::CcSink for CcView<'_> {
         // Even a null pair is a clock tick: keep a displayed caption's
         // provisional end ahead of it.
         self.writer608.advance(at);
+        if self.writer608.has_open() {
+            *self.last_608_activity = Some(at);
+            // The 708 copy is often sent before the 608 one: end it now that
+            // the better copy is on screen.
+            self.writer708.end_all(at);
+        }
     }
 
     fn cc_708(&mut self, data: [u8; 2], packet_start: bool, pts: Option<i64>) {
         let now = pts.unwrap_or(self.fallback_pts);
         self.d708.push(data, packet_start, now);
         let at = now + self.d708.delay_ticks();
-        if let Some(captions) = self.d708.take_dirty_captions() {
+        let prefer_608 = self
+            .last_608_activity
+            .is_some_and(|last| at - last <= PREFER_608_TICKS);
+        if prefer_608 {
+            // Broadcasts carry the same caption in both standards. While the
+            // 608 copy is displayed, the 708 mirror (with its own, often
+            // wrong, window anchors) only duplicates it: drop the updates and
+            // end whatever of it was already written.
+            let _ = self.d708.take_dirty_captions();
+            self.writer708.end_all(at);
+        } else if let Some(captions) = self.d708.take_dirty_captions() {
             for caption in captions {
                 self.writer708.update_keyed(
                     caption.window as usize,
@@ -754,6 +790,9 @@ struct Pipeline {
     /// Recent 608 display events, kept across batches so a 708 copy of the
     /// same caption that arrives in a later batch is still folded into it.
     recent_608: Vec<CaptionEvent>,
+    /// Newest time a 608 caption was on screen. The 708 track mirrors it, so
+    /// while this is recent the mirror is suppressed.
+    last_608_activity: Option<i64>,
 }
 
 /// Drops 708 display events that duplicate a 608 event: the same caption
@@ -822,6 +861,9 @@ fn fold_duplicate_708_events(
         .collect()
 }
 
+/// How long after a 608 caption was last displayed the 708 mirror stays
+/// suppressed: the two copies of one caption can start a second apart.
+const PREFER_608_TICKS: i64 = 2 * TICKS_PER_SECOND;
 /// How far apart two copies of one caption may start and still be folded:
 /// the 708 copy can trail the 608 one by a couple of seconds.
 const DUPLICATE_FOLD_TICKS: i64 = 5 * TICKS_PER_SECOND;
@@ -853,6 +895,7 @@ impl Pipeline {
             next_seq: 0,
             pts_offset: 0,
             recent_608: Vec::new(),
+            last_608_activity: None,
         }
     }
 
@@ -881,6 +924,7 @@ impl Pipeline {
         self.d608.reset();
         self.d708.reset();
         self.recent_608.clear();
+        self.last_608_activity = None;
         self.writer608.flush(self.last_pts);
         self.writer708.flush(self.last_pts);
     }
@@ -922,6 +966,7 @@ impl Pipeline {
                 writer708: &mut self.writer708,
                 channel608: self.channel608,
                 fallback_pts: self.last_pts,
+                last_608_activity: &mut self.last_608_activity,
             };
             match pending.item {
                 CcItem::Field608 { field, b1, b2 } => {
@@ -1695,18 +1740,23 @@ mod tests {
         assert_eq!(shows(&third.events).len(), 1, "{:?}", third.events);
     }
 
-    /// Feeds one DTVCC service block, reporting every window slot to `w`.
-    fn feed_708(dec: &mut cea708::Cea708Decoder, w: &mut CueWriter, at: i64, block: &[u8]) {
+    /// Builds one DTVCC packet carrying a service block, as 2-byte pairs.
+    fn dtvcc_pairs(seq: u8, block: &[u8]) -> Vec<[u8; 2]> {
         let mut payload = vec![(1 << 5) | (block.len() as u8 & 0x1F)];
         payload.extend_from_slice(block);
         if payload.len() % 2 == 0 {
             payload.push(0);
         }
         let size_code = payload.len().div_ceil(2) as u8;
-        let mut bytes = vec![size_code];
+        let mut bytes = vec![(seq << 6) | size_code];
         bytes.extend_from_slice(&payload);
-        for (n, pair) in bytes.chunks(2).enumerate() {
-            dec.push([pair[0], pair[1]], n == 0, at);
+        bytes.chunks(2).map(|pair| [pair[0], pair[1]]).collect()
+    }
+
+    /// Feeds one DTVCC service block, reporting every window slot to `w`.
+    fn feed_708(dec: &mut cea708::Cea708Decoder, w: &mut CueWriter, at: i64, block: &[u8]) {
+        for (n, pair) in dtvcc_pairs(0, block).iter().enumerate() {
+            dec.push(*pair, n == 0, at);
             if let Some(captions) = dec.take_dirty_captions() {
                 for caption in captions {
                     w.update_keyed(caption.window as usize, &caption.text, at, caption.position);
@@ -1714,6 +1764,74 @@ mod tests {
             }
             w.advance(at);
         }
+    }
+
+    /// While the 608 copy of a caption is displayed, the 708 mirror is not
+    /// shown - whichever of the two arrives first - and the mirror comes back
+    /// once 608 has nothing.
+    #[test]
+    fn the_708_mirror_is_suppressed_while_608_is_displayed() {
+        let mut d608 = cea608::Cea608Decoder::new();
+        let mut d708 = cea708::Cea708Decoder::new(1);
+        let mut w608 = CueWriter::default();
+        let mut w708 = CueWriter::default();
+        let mut last = None;
+        {
+            let mut view = CcView {
+                d608: &mut d608,
+                d708: &mut d708,
+                writer608: &mut w608,
+                writer708: &mut w708,
+                channel608: cea608::Channel::Cc1,
+                fallback_pts: 0,
+                last_608_activity: &mut last,
+            };
+            // The 708 mirror arrives first: nothing on 608 yet, so it shows.
+            let block = [0x98, 0x23, 0x00, 0x00, 0x00, 0x0F, 0x00, b'H', b'I'];
+            for (n, pair) in dtvcc_pairs(0, &block).iter().enumerate() {
+                view.cc_708(*pair, n == 0, Some(0));
+            }
+            // The 608 copy of the same caption appears.
+            for (b1, b2) in [(0x14, 0x20), (0x14, 0x70), (b'H', b'I'), (0x14, 0x2F)] {
+                view.cc_608(
+                    1,
+                    cea608::with_parity(b1),
+                    cea608::with_parity(b2),
+                    Some(90_000),
+                );
+            }
+            // A later 708 update is dropped while 608 is displayed.
+            let block = [
+                0x88, 0x01, 0x98, 0x23, 0x00, 0x00, 0x00, 0x0F, 0x00, b'B', b'Y', b'E',
+            ];
+            for (n, pair) in dtvcc_pairs(1, &block).iter().enumerate() {
+                view.cc_708(*pair, n == 0, Some(180_000));
+            }
+            // 608 is erased, and after the grace window 708 drives again.
+            view.cc_608(
+                1,
+                cea608::with_parity(0x14),
+                cea608::with_parity(0x2C),
+                Some(270_000),
+            );
+            let block = [
+                0x88, 0x01, 0x98, 0x23, 0x00, 0x00, 0x00, 0x0F, 0x00, b'O', b'K',
+            ];
+            for (n, pair) in dtvcc_pairs(2, &block).iter().enumerate() {
+                view.cc_708(*pair, n == 0, Some(5 * TICKS_PER_SECOND));
+            }
+        }
+        let events = take_events(&mut w708);
+        let texts: Vec<&str> = shows(&events).iter().map(|show| show.2.trim()).collect();
+        assert_eq!(texts, vec!["HI", "OK"], "{events:?}");
+        assert_eq!(
+            ends(&events).len(),
+            1,
+            "the mirror cue was ended: {events:?}"
+        );
+        // 608 itself is unaffected.
+        let events = take_events(&mut w608);
+        assert_eq!(shows(&events)[0].2, "HI");
     }
 
     /// A window that is hidden no longer displays text, and the consumer has
