@@ -50,6 +50,18 @@ impl PtsState {
             ticks = self.last + 1;
         }
         let ticks = ticks.max(self.last);
+        // A reordered frame (B-frame decode order) carries an earlier PTS than
+        // the clock already reached. Recording it would pair that PTS with a
+        // tick it never reached, and every later lookup would inherit the
+        // difference: the subtitle timeline then runs that far ahead of the
+        // video. The previous record already holds the right offset.
+        if self
+            .records
+            .back()
+            .is_some_and(|record| ticks <= record.ticks)
+        {
+            return;
+        }
         self.last = ticks;
         if self.records.len() >= MAX_RECORDS {
             self.records.pop_front();
@@ -210,6 +222,17 @@ mod tests {
         assert_eq!(tracker.map(500_000), Some(590_000));
         // A tick before the first record extrapolates backwards.
         assert_eq!(tracker.map(-1000), Some(89_000));
+    }
+
+    /// A B-frame arrives with an earlier PTS than the clock already reached;
+    /// its record must not shift the tick-to-PTS map.
+    #[test]
+    fn reordered_pes_do_not_shift_the_map() {
+        let mut tracker = PtsTracker::new();
+        // Decode order: 90_000, then a B-frame at 72_000, then 108_000.
+        tracker.scan(&stream(&[90_000, 72_000, 108_000]));
+        assert_eq!(tracker.map(0), Some(90_000));
+        assert_eq!(tracker.map(9_000), Some(99_000));
     }
 
     #[test]
