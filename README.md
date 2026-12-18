@@ -67,7 +67,7 @@ required; everything else has a default.
 | `CAPTIOND_HLS_WINDOW` | `10` | Subtitle segments kept in the rolling playlist |
 | `CAPTIOND_VTT_MAX_CUES` | `512` | Cue history kept per caption option set (bounded memory) |
 | `CAPTIOND_LINGER_SECS` | `15` | How long a session keeps its upstream connection after the last subscriber leaves |
-| `CAPTIOND_UPSTREAM_MAX_FAILURES` | `5` | Consecutive upstream failures before a session gives up |
+| `CAPTIOND_UPSTREAM_MAX_FAILURES` | `5` | Consecutive hard upstream failures before a session gives up; stream-limit rejections retry instead of counting |
 | `CAPTIOND_REQUEST_TIMEOUT_SECS` | `15` | Timeout for non-streaming upstream requests |
 | `CAPTIOND_TOKEN` | empty (no auth) | When set, every `/vtt/`, `/hls/` and `/playlist.m3u` request must carry `?token=`; `/health` and `/channels` stay open |
 | `RUST_LOG` | `captiond=info,warn` | `tracing-subscriber` filter |

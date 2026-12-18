@@ -8,9 +8,12 @@
 //!
 //! A session outlives its last subscriber by `CAPTIOND_LINGER_SECS`, which
 //! absorbs client reconnects without churning the (small) upstream stream
-//! budget. Every queue here is bounded, every wait is either timeout-bounded
-//! or interruptible by shutdown, and a panicking supervisor still marks the
-//! session finished through [`FinishGuard`].
+//! budget. A stream-limit rejection is transient (the provider's
+//! concurrent-stream cap is shared with normal viewing), so it is retried
+//! with its own backoff instead of ending the session. Every queue here is
+//! bounded, every wait is either timeout-bounded or interruptible by
+//! shutdown, and a panicking supervisor still marks the session finished
+//! through [`FinishGuard`].
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -48,6 +51,10 @@ const MAX_SESSIONS: usize = 256;
 const VTT_REPLAY_TICKS: i64 = 15 * TICKS_PER_SECOND;
 const BACKOFF_BASE: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
+/// Stream-limit rejections are transient (the provider's concurrent-stream
+/// cap is shared with normal viewing and channel zapping), so they back off
+/// more gently than a hard failure: 5 s doubling to the same 30 s cap.
+const STREAM_LIMIT_BACKOFF_BASE: Duration = Duration::from_secs(5);
 /// A live stream that sends nothing for this long is considered dead.
 const STALL_TIMEOUT: Duration = Duration::from_secs(60);
 /// A stream that ends sooner than this is treated as a failure, not a normal
@@ -70,6 +77,79 @@ fn backoff(failures: u32) -> Duration {
     BACKOFF_BASE
         .saturating_mul(1u32 << failures.saturating_sub(1).min(5))
         .min(BACKOFF_MAX)
+}
+
+/// Whether an upstream error is transient: worth retrying without counting
+/// toward the give-up threshold. The stream limit is the provider's
+/// concurrent-stream cap, shared with normal viewing, so it clears by itself.
+fn is_transient(error: &UpstreamError) -> bool {
+    matches!(error, UpstreamError::StreamLimit)
+}
+
+/// Pause before retrying a stream-limit rejection: 5 s, doubling, capped at
+/// [`BACKOFF_MAX`].
+fn stream_limit_backoff(attempts: u32) -> Duration {
+    let doublings = attempts.saturating_sub(1).min(3);
+    (STREAM_LIMIT_BACKOFF_BASE * (1u32 << doublings)).min(BACKOFF_MAX)
+}
+
+/// What to do after a failed pull.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FailureDecision {
+    /// Pause before the next attempt.
+    pause: Duration,
+    /// Stop the session: the ordinary-failure threshold was reached.
+    give_up: bool,
+}
+
+/// The supervisor's failure bookkeeping.
+///
+/// Ordinary failures share one count and give up after `max_failures`
+/// consecutive tries. Stream-limit rejections are transient: they have their
+/// own count, never give up, and back off from 5 s to 30 s. A rejection after
+/// a connection had been established restarts that backoff.
+#[derive(Debug)]
+struct FailurePolicy {
+    max_failures: u32,
+    failures: u32,
+    stream_limits: u32,
+}
+
+impl FailurePolicy {
+    fn new(max_failures: u32) -> Self {
+        Self {
+            max_failures: max_failures.max(1),
+            failures: 0,
+            stream_limits: 0,
+        }
+    }
+
+    /// Records a failed pull. `connected` is whether the upstream connection
+    /// had been established before this failure.
+    fn record(&mut self, error: &UpstreamError, connected: bool) -> FailureDecision {
+        if is_transient(error) {
+            if connected {
+                self.stream_limits = 0;
+            }
+            self.stream_limits = self.stream_limits.saturating_add(1);
+            return FailureDecision {
+                pause: stream_limit_backoff(self.stream_limits),
+                give_up: false,
+            };
+        }
+        self.failures = self.failures.saturating_add(1);
+        FailureDecision {
+            pause: backoff(self.failures),
+            give_up: self.failures >= self.max_failures,
+        }
+    }
+
+    /// A pull ended normally or the channel was re-resolved: nothing is
+    /// failing any more.
+    fn reset(&mut self) {
+        self.failures = 0;
+        self.stream_limits = 0;
+    }
 }
 
 /// The caption options a group decodes, as a hashable key.
@@ -653,7 +733,7 @@ async fn supervise(
     upstream: UpstreamClient,
     sessions: Weak<Mutex<HashMap<u32, Arc<Session>>>>,
 ) {
-    let mut failures: u32 = 0;
+    let mut policy = FailurePolicy::new(config.upstream_max_failures);
     let mut channel_id = session.channel_id();
     let mut channel_name = session.channel_name.clone();
     loop {
@@ -676,9 +756,13 @@ async fn supervise(
             PullOutcome::Ended => {
                 // A stream that ends immediately must not spin the loop.
                 let rapid = started.elapsed() < RAPID_RECONNECT;
-                failures = if rapid { failures.saturating_add(1) } else { 0 };
+                if rapid {
+                    policy.failures = policy.failures.saturating_add(1);
+                } else {
+                    policy.reset();
+                }
                 debug!(channel = channel_id, rapid, "upstream stream ended");
-                if rapid && failures >= config.upstream_max_failures {
+                if rapid && policy.failures >= config.upstream_max_failures {
                     warn!(
                         channel = channel_id,
                         "upstream keeps ending immediately, giving up"
@@ -686,7 +770,7 @@ async fn supervise(
                     break;
                 }
                 let pause = if rapid {
-                    backoff(failures)
+                    backoff(policy.failures)
                 } else {
                     Duration::from_secs(1)
                 };
@@ -704,25 +788,50 @@ async fn supervise(
                 if let Some(name) = name {
                     channel_name = name;
                 }
-                failures = 0;
+                policy.reset();
                 if !sleep_or_shutdown(&session, RETRY_PAUSE).await {
                     break;
                 }
             }
             PullOutcome::Failed(error) => {
-                failures = failures.saturating_add(1);
-                session
-                    .status
-                    .send_replace(SessionStatus::Failed(FailureKind::from(&error)));
-                warn!(channel = channel_id, failures, error = %error, "upstream pull failed");
-                if failures >= config.upstream_max_failures {
+                // The status tells whether this pull had a live connection
+                // before failing, which restarts the stream-limit backoff.
+                let connected = matches!(*session.status.borrow(), SessionStatus::Streaming);
+                let decision = policy.record(&error, connected);
+                let kind = FailureKind::from(&error);
+                if decision.give_up {
+                    session.status.send_replace(SessionStatus::Failed(kind));
                     warn!(
                         channel = channel_id,
+                        failures = policy.failures,
+                        error = %error,
                         "giving up after repeated upstream failures"
                     );
                     break;
                 }
-                if !sleep_or_shutdown(&session, backoff(failures)).await {
+                if is_transient(&error) {
+                    // Waiting for a stream slot is not a failure of the
+                    // session: stay Connecting so subscribers keep the last
+                    // served segments and a new acquire waits rather than
+                    // getting an immediate error.
+                    session.status.send_replace(SessionStatus::Connecting);
+                    warn!(
+                        channel = channel_id,
+                        attempts = policy.stream_limits,
+                        error = %error,
+                        pause = ?decision.pause,
+                        "upstream stream limit reached, retrying"
+                    );
+                } else {
+                    session.status.send_replace(SessionStatus::Failed(kind));
+                    warn!(
+                        channel = channel_id,
+                        failures = policy.failures,
+                        error = %error,
+                        "upstream pull failed"
+                    );
+                }
+                if !sleep_or_shutdown(&session, decision.pause).await {
                     break;
                 }
             }
@@ -969,5 +1078,81 @@ async fn pull_hls(
         if !sleep_or_shutdown(session, pause).await {
             return PullOutcome::Stopped;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn network() -> UpstreamError {
+        UpstreamError::Network("timeout")
+    }
+
+    #[test]
+    fn only_the_stream_limit_is_transient() {
+        assert!(is_transient(&UpstreamError::StreamLimit));
+        for error in [
+            UpstreamError::NotFound,
+            UpstreamError::Unauthorized,
+            UpstreamError::Status(500),
+            network(),
+            UpstreamError::Invalid("bad".to_string()),
+        ] {
+            assert!(!is_transient(&error), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn stream_limit_backoff_starts_at_five_seconds_and_caps_at_thirty() {
+        assert_eq!(stream_limit_backoff(0), Duration::from_secs(5));
+        assert_eq!(stream_limit_backoff(1), Duration::from_secs(5));
+        assert_eq!(stream_limit_backoff(2), Duration::from_secs(10));
+        assert_eq!(stream_limit_backoff(3), Duration::from_secs(20));
+        assert_eq!(stream_limit_backoff(4), Duration::from_secs(30));
+        assert_eq!(stream_limit_backoff(u32::MAX), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn stream_limit_never_exhausts_the_failure_threshold() {
+        let mut policy = FailurePolicy::new(2);
+        for _ in 0..20 {
+            let decision = policy.record(&UpstreamError::StreamLimit, false);
+            assert!(!decision.give_up, "a stream limit is transient");
+        }
+        assert_eq!(policy.failures, 0, "it has its own counter");
+        // Ordinary errors are neither diluted nor advanced by that streak.
+        assert!(!policy.record(&network(), false).give_up);
+        let decision = policy.record(&network(), false);
+        assert!(decision.give_up, "a non-StreamLimit error still gives up");
+        assert_eq!(decision.pause, backoff(2));
+    }
+
+    #[test]
+    fn a_connected_stream_limit_restarts_the_backoff() {
+        let mut policy = FailurePolicy::new(3);
+        for _ in 0..5 {
+            policy.record(&UpstreamError::StreamLimit, false);
+        }
+        assert_eq!(
+            policy.record(&UpstreamError::StreamLimit, false).pause,
+            Duration::from_secs(30)
+        );
+        // A rejection after a served connection starts over.
+        assert_eq!(
+            policy.record(&UpstreamError::StreamLimit, true).pause,
+            Duration::from_secs(5)
+        );
+    }
+
+    #[test]
+    fn ordinary_failures_keep_their_own_backoff() {
+        let mut policy = FailurePolicy::new(5);
+        assert_eq!(policy.record(&network(), false).pause, backoff(1));
+        // A stream limit in between does not touch that count.
+        policy.record(&UpstreamError::StreamLimit, false);
+        assert_eq!(policy.record(&network(), false).pause, backoff(2));
+        policy.reset();
+        assert_eq!(policy.record(&network(), false).pause, backoff(1));
     }
 }

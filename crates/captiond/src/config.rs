@@ -94,6 +94,8 @@ pub struct Config {
     /// Channel-list cap; a larger upstream lineup is truncated with a warning.
     pub max_channels: usize,
     pub linger_secs: u64,
+    /// Consecutive hard upstream failures before a session gives up.
+    /// Stream-limit rejections are transient and retry instead of counting.
     pub upstream_max_failures: u32,
     pub request_timeout_secs: u64,
     /// Optional shared secret required as `?token=` under `/vtt/` and `/hls/`.
