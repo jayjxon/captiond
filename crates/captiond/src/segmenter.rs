@@ -491,10 +491,13 @@ mod tests {
 
     #[test]
     fn cue_block_renders_position_as_settings() {
+        // A centred box at 25% with size 75 would span -12.5..62.5; the clamp
+        // slides it to 37 so it starts at 0.
         let position = CaptionPosition::new(100, 25, 75, caption_core::CaptionAlign::Center);
+        assert_eq!(position.column_pct, 37);
         assert_eq!(
             cue_block(&positioned(secs(1), secs(2), "HI", position)),
-            "00:00:01.000 --> 00:00:02.000 line:100% position:25% align:center size:75%\nHI\n\n"
+            "00:00:01.000 --> 00:00:02.000 line:100% position:37% align:center size:75%\nHI\n\n"
         );
     }
 
@@ -508,13 +511,15 @@ mod tests {
 
     #[test]
     fn position_is_clamped_to_the_screen() {
-        let position = CaptionPosition::new(250, 90, 90, caption_core::CaptionAlign::End);
+        // A right-anchored box that would start left of the screen is slid
+        // right, keeping its width; the line is clamped to the bottom.
+        let position = CaptionPosition::new(250, 10, 90, caption_core::CaptionAlign::End);
         assert_eq!(position.line_pct, 100);
         assert_eq!(position.column_pct, 90);
-        assert_eq!(position.width_pct, 10);
+        assert_eq!(position.width_pct, 90);
         assert_eq!(
             cue_block(&positioned(0, secs(1), "X", position)),
-            "00:00:00.000 --> 00:00:01.000 line:100% position:90% align:end size:10%\nX\n\n"
+            "00:00:00.000 --> 00:00:01.000 line:100% position:90% align:end size:90%\nX\n\n"
         );
     }
 

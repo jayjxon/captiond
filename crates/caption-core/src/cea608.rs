@@ -528,29 +528,55 @@ impl Cea608Decoder {
     }
 }
 
-/// Where the first visible row of a screen sits: its 1-based row as a
-/// percentage of the screen height, its first non-space column, the columns
-/// left from there, and whether the row looks horizontally centred.
+/// Where a caption sits on a screen, in WebVTT cue-setting terms.
 ///
-/// 608 has no explicit alignment code, so a row whose left and right margins
-/// match (within one cell) is reported as centred; everything else is
-/// left-aligned.
+/// The line is the top of the first visible row as a percentage of the screen
+/// height: WebVTT's default `lineAlign:start` places the top of the cue box at
+/// `line`, so a bottom-row caption must report the top of that row, not its
+/// bottom, or the box starts at 100% and is clipped.
+///
+/// The horizontal extent is the union of every visible row (leftmost first
+/// cell to rightmost last cell). `position` is the anchor `align` refers to:
+/// the left edge for start, the centre for a centred row, the right edge for a
+/// row flush with the right margin. 608 has no explicit alignment code, so a
+/// row whose left and right margins match (within one cell) is reported as
+/// centred, and one that reaches the right edge as end-aligned; everything
+/// else is left-aligned.
 fn screen_position(screen: &Screen) -> Option<CaptionPosition> {
-    let (row_idx, row) = screen
-        .iter()
-        .enumerate()
-        .find(|(_, row)| row.iter().any(|&c| c != ' '))?;
-    let first = row.iter().position(|&c| c != ' ')?;
-    let last = row.iter().rposition(|&c| c != ' ')?;
-    let line_pct = ((row_idx + 1) * 100 / ROWS) as u8;
-    let column_pct = (first * 100 / COLS) as u8;
+    let mut top_row = None;
+    let mut first = COLS;
+    let mut last = 0;
+    for (row_idx, row) in screen.iter().enumerate() {
+        let Some(row_first) = row.iter().position(|&c| c != ' ') else {
+            continue;
+        };
+        let row_last = row
+            .iter()
+            .rposition(|&c| c != ' ')
+            .expect("a row with a non-space cell has a last one");
+        top_row.get_or_insert(row_idx);
+        first = first.min(row_first);
+        last = last.max(row_last);
+    }
+    let top_row = top_row?;
+    let line_pct = (top_row * 100 / ROWS) as u8;
+    let width_pct = ((last - first + 1) * 100 / COLS) as u8;
+    let left_margin = first;
     let right_margin = COLS - 1 - last;
-    let align = if first > 0 && first.abs_diff(right_margin) <= 1 {
-        CaptionAlign::Center
+    let (column_pct, align) = if left_margin > 0 && left_margin.abs_diff(right_margin) <= 1 {
+        // Centred text: `position` is the centre of the box, not its left
+        // edge, so a centred cue renders symmetrically instead of half
+        // off-screen.
+        (
+            ((first + last + 1) * 100 / (2 * COLS)) as u8,
+            CaptionAlign::Center,
+        )
+    } else if right_margin == 0 && left_margin > 0 {
+        // Text flush with the right edge: anchor at the right edge.
+        (((last + 1) * 100 / COLS) as u8, CaptionAlign::End)
     } else {
-        CaptionAlign::Start
+        ((first * 100 / COLS) as u8, CaptionAlign::Start)
     };
-    let width_pct = ((COLS - first) * 100 / COLS) as u8;
     Some(CaptionPosition::new(line_pct, column_pct, width_pct, align))
 }
 
@@ -946,16 +972,19 @@ mod tests {
         let (text, position) = dec.take_display(Channel::Cc1).unwrap();
         assert_eq!(text, "HI");
         let position = position.unwrap();
-        assert_eq!(position.line_pct, 100, "row 15 is the bottom");
+        // WebVTT's default lineAlign:start puts the TOP of the box at `line`:
+        // row 15 starts at 14/15 of the height, so a bottom-row caption is not
+        // pushed off the bottom.
+        assert_eq!(position.line_pct, 93, "row 15 starts at 93%");
         assert_eq!(position.column_pct, 0);
-        assert_eq!(position.width_pct, 100);
+        assert_eq!(position.width_pct, 6, "HI is two of 32 columns");
         assert_eq!(position.align, CaptionAlign::Start);
 
         pair(&mut dec, 1, 0x14, 0x2C); // EDM
         pair(&mut dec, 1, 0x11, 0x40); // PAC row 1
         pair(&mut dec, 1, b'H', b'I');
         let (_, position) = dec.take_display(Channel::Cc1).unwrap();
-        assert_eq!(position.unwrap().line_pct, 6, "row 1 is near the top");
+        assert_eq!(position.unwrap().line_pct, 0, "row 1 is the top");
     }
 
     #[test]
@@ -981,14 +1010,32 @@ mod tests {
     }
 
     #[test]
-    fn position_clamps_the_box_to_the_right_edge() {
+    fn position_keeps_a_right_edge_window_on_screen() {
         let mut screen = blank_screen();
-        screen[14][30] = 'X';
+        screen[14][31] = 'X';
         let position = screen_position(&screen).unwrap();
-        assert_eq!(position.line_pct, 100);
-        assert_eq!(position.column_pct, 93);
-        assert_eq!(position.width_pct, 6);
-        assert!(position.column_pct as u16 + position.width_pct as u16 <= 100);
+        assert_eq!(position.line_pct, 93);
+        // Flush with the right edge: the anchor is that edge, the box extends
+        // left from it, so it never leaves the screen.
+        assert_eq!(position.align, CaptionAlign::End);
+        assert_eq!(position.column_pct, 100);
+        assert_eq!(position.width_pct, 3);
+        assert!(
+            position.column_pct as u16 >= position.width_pct as u16,
+            "the box starts at or after 0"
+        );
+    }
+
+    #[test]
+    fn position_extends_over_every_visible_row() {
+        let mut screen = blank_screen();
+        screen[5][1..=3].fill('A'); // row 6: columns 1..=3
+        screen[6][10..=20].fill('B'); // row 7: columns 10..=20
+        let position = screen_position(&screen).unwrap();
+        assert_eq!(position.line_pct, 33, "the first row is row 6");
+        assert_eq!(position.width_pct, 62, "20 of 32 columns, 1..=20");
+        assert_eq!(position.column_pct, 3, "anchored at the first column");
+        assert_eq!(position.align, CaptionAlign::Start);
     }
 
     #[test]
@@ -998,11 +1045,11 @@ mod tests {
         pair(&mut dec, 1, 0x14, 0x70); // PAC row 15
         pair(&mut dec, 1, b'A', b'B');
         let before = dec.take_display(Channel::Cc1).unwrap().1.unwrap();
-        assert_eq!(before.line_pct, 100);
+        assert_eq!(before.line_pct, 93);
         pair(&mut dec, 1, 0x14, 0x2D); // CR: the window scrolls up
         pair(&mut dec, 1, b'C', b'D');
         let after = dec.take_display(Channel::Cc1).unwrap().1.unwrap();
-        assert_eq!(after.line_pct, 93, "the top visible row is now row 14");
+        assert_eq!(after.line_pct, 86, "the top visible row is now row 14");
         assert!(after.line_pct < before.line_pct);
     }
 
@@ -1015,8 +1062,24 @@ mod tests {
             pair(&mut dec, 1, b'A', b'A'); // 24 columns: 4 ..= 27
         }
         let position = dec.take_display(Channel::Cc1).unwrap().1.unwrap();
-        assert_eq!(position.column_pct, 12);
         assert_eq!(position.align, CaptionAlign::Center);
+        // `position` is the centre of a centred box, not its left edge.
+        assert_eq!(position.column_pct, 50);
+        assert_eq!(position.width_pct, 75, "24 of 32 columns");
+        let left = position.column_pct as i16 - position.width_pct as i16 / 2;
+        let right = left + position.width_pct as i16;
+        assert!((0..=100).contains(&left), "box starts on screen: {left}");
+        assert!(right <= 100, "box ends on screen: {right}");
+    }
+
+    #[test]
+    fn right_flush_text_is_reported_as_end_aligned() {
+        let mut screen = blank_screen();
+        screen[14][26..=31].fill('X');
+        let position = screen_position(&screen).unwrap();
+        assert_eq!(position.align, CaptionAlign::End);
+        assert_eq!(position.column_pct, 100, "the right edge");
+        assert_eq!(position.width_pct, 18, "6 of 32 columns");
     }
 
     #[test]

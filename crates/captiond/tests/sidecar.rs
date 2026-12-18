@@ -844,9 +844,7 @@ fn displayed_caption_reaches_webvtt_before_it_is_erased() {
     segmenter.advance(8 * 90_000, |_| Some(0));
     let vtt = segmenter.segment(0).unwrap().to_webvtt();
     assert!(
-        vtt.contains(
-            "00:00:00.000 --> 00:00:04.000 line:100% position:0% align:start size:100%\nHI"
-        ),
+        vtt.contains("00:00:00.000 --> 00:00:04.000 line:93% position:0% align:start size:6%\nHI"),
         "{vtt}"
     );
 
@@ -884,9 +882,7 @@ fn displayed_caption_reaches_webvtt_before_it_is_erased() {
     segmenter.advance(8 * 90_000, |_| Some(0));
     let vtt = segmenter.segment(0).unwrap().to_webvtt();
     assert!(
-        vtt.contains(
-            "00:00:00.000 --> 00:00:03.000 line:100% position:0% align:start size:100%\nHI"
-        ),
+        vtt.contains("00:00:00.000 --> 00:00:03.000 line:93% position:0% align:start size:6%\nHI"),
         "{vtt}"
     );
 }
@@ -943,25 +939,22 @@ fn long_caption_is_not_lost_to_the_hold_back() {
     // carries the caption.
     let first = segmenter.segment(0).unwrap().to_webvtt();
     assert!(
-        first.contains(
-            "00:00:00.000 --> 00:00:04.000 line:100% position:0% align:start size:100%\nHI"
-        ),
+        first
+            .contains("00:00:00.000 --> 00:00:04.000 line:93% position:0% align:start size:6%\nHI"),
         "{first}"
     );
     let second = segmenter.segment(1).unwrap().to_webvtt();
     assert!(
-        second.contains(
-            "00:00:04.000 --> 00:00:08.000 line:100% position:0% align:start size:100%\nHI"
-        ),
+        second
+            .contains("00:00:04.000 --> 00:00:08.000 line:93% position:0% align:start size:6%\nHI"),
         "{second}"
     );
     // Segment 2 was still open when the erase arrived: clipped at 10s, no
     // text after the caption ended.
     let third = segmenter.segment(2).unwrap().to_webvtt();
     assert!(
-        third.contains(
-            "00:00:08.000 --> 00:00:10.000 line:100% position:0% align:start size:100%\nHI"
-        ),
+        third
+            .contains("00:00:08.000 --> 00:00:10.000 line:93% position:0% align:start size:6%\nHI"),
         "{third}"
     );
 }
@@ -1004,9 +997,7 @@ fn positioned_caption_reaches_the_webvtt_segment() {
     segmenter.advance(8 * 90_000, |_| Some(0));
     let vtt = segmenter.segment(0).unwrap().to_webvtt();
     assert!(
-        vtt.contains(
-            "00:00:01.000 --> 00:00:02.000 line:100% position:0% align:start size:100%\nHI"
-        ),
+        vtt.contains("00:00:01.000 --> 00:00:02.000 line:93% position:0% align:start size:6%\nHI"),
         "{vtt}"
     );
 }

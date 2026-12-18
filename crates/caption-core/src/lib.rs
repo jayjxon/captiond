@@ -130,13 +130,19 @@ impl CaptionAlign {
 /// Where a caption sits on screen, in percent of the video rectangle.
 ///
 /// The decoders fill this from the CEA-608 screen grid or the CEA-708 window
-/// anchor. Percentages are clamped to `0..=100`, and `column_pct + width_pct`
-/// never exceeds 100, so the values are always valid WebVTT cue settings.
+/// anchor. Percentages are clamped to `0..=100` and the cue box is kept inside
+/// the screen, so the values are always valid WebVTT cue settings.
+///
+/// `column_pct` follows WebVTT's `position` semantics: it is the anchor the
+/// cue box is aligned to, not always its left edge. With `align:start` the box
+/// extends right from it, with `align:center` it is symmetric around it, and
+/// with `align:end` it extends left from it (the anchor is the right edge).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CaptionPosition {
-    /// Top of the caption, as a percentage from the top of the screen.
+    /// Top of the caption box, as a percentage from the top of the screen.
     pub line_pct: u8,
-    /// Left edge (or anchor, for centred/right-aligned captions) in percent.
+    /// WebVTT `position` anchor in percent: left edge, centre or right edge,
+    /// depending on `align`.
     pub column_pct: u8,
     /// Width of the caption box in percent.
     pub width_pct: u8,
@@ -144,14 +150,36 @@ pub struct CaptionPosition {
 }
 
 impl CaptionPosition {
-    /// Builds a position, clamping every percentage and keeping the box on
-    /// screen: `column_pct + width_pct <= 100`.
+    /// Builds a position, clamping every percentage and keeping the cue box
+    /// inside `0..=100` according to `align`:
+    ///
+    /// - `start`: the anchor is the left edge, so the width is cut at the
+    ///   right edge;
+    /// - `center`: the anchor is the centre, so the box is slid sideways
+    ///   when it would overhang either edge;
+    /// - `end`: the anchor is the right edge, so the box is slid right when
+    ///   it would start left of the screen.
+    ///
+    /// Sliding rather than shrinking keeps the text extent for centred and
+    /// right-aligned boxes; only a start-anchored box shrinks, because its
+    /// anchor (the text's left edge) is the part that must not move.
     pub fn new(line_pct: u8, column_pct: u8, width_pct: u8, align: CaptionAlign) -> Self {
-        let column_pct = column_pct.min(100);
+        let line_pct = line_pct.min(100);
+        let mut column_pct = column_pct.min(100);
+        let mut width_pct = width_pct.min(100);
+        match align {
+            CaptionAlign::Start => width_pct = width_pct.min(100 - column_pct),
+            CaptionAlign::Center => {
+                let left = width_pct / 2;
+                let right = width_pct - left;
+                column_pct = column_pct.clamp(left, 100 - right);
+            }
+            CaptionAlign::End => column_pct = column_pct.max(width_pct),
+        }
         Self {
-            line_pct: line_pct.min(100),
+            line_pct,
             column_pct,
-            width_pct: width_pct.min(100 - column_pct),
+            width_pct,
             align,
         }
     }
@@ -382,40 +410,47 @@ impl CueWriter {
                 self.advance_key(key, at);
                 return;
             }
-            if !text.is_empty() && text.starts_with(open.text.as_str()) && open.position == position
-            {
+            if !text.is_empty() && text.starts_with(open.text.as_str()) {
                 // A paint that only extends the word being typed is not a new
                 // caption piece: grow the open text in place and let the
                 // continuations carry it. Only a completed word (or one that
                 // has been building for too long) starts a fresh piece, so
                 // consumers get word-level updates instead of one per paint.
+                //
+                // The position follows the text: a longer line widens the
+                // cue box, so the new extent is stored on the open cue
+                // instead of ending it. Splitting on every widened paint
+                // would emit one cue per character.
                 if !completes_word(&open.text, text)
                     && at.saturating_sub(open.start) < WORD_BUILD_TICKS
                 {
                     let open = self.open[key].as_mut().expect("an open cue");
                     open.text.clear();
                     open.text.push_str(text);
+                    open.position = position;
                     self.advance_key(key, at);
                     return;
                 }
-                // Typed text: the old text ended at `at`, the longer text
-                // starts there under a fresh id.
-                self.end_open_key(key, at);
-                let id = self.alloc_id();
-                let event_end = at.saturating_add(PROVISIONAL_TICKS);
-                let open = self.open[key].as_mut().expect("an open cue");
-                open.text.clear();
-                open.text.push_str(text);
-                open.id = id;
-                open.event_end = event_end;
-                let cue = CaptionCue {
-                    start_ticks: at,
-                    end_ticks: event_end,
-                    text: open.text.clone(),
-                    position,
-                };
-                self.events.push(CaptionEvent::Show { id, cue });
-                return;
+                if open.position == position {
+                    // Typed text: the old text ended at `at`, the longer text
+                    // starts there under a fresh id.
+                    self.end_open_key(key, at);
+                    let id = self.alloc_id();
+                    let event_end = at.saturating_add(PROVISIONAL_TICKS);
+                    let open = self.open[key].as_mut().expect("an open cue");
+                    open.text.clear();
+                    open.text.push_str(text);
+                    open.id = id;
+                    open.event_end = event_end;
+                    let cue = CaptionCue {
+                        start_ticks: at,
+                        end_ticks: event_end,
+                        text: open.text.clone(),
+                        position,
+                    };
+                    self.events.push(CaptionEvent::Show { id, cue });
+                    return;
+                }
             }
         }
         // A replacement or an erase.
@@ -1270,6 +1305,54 @@ mod tests {
         assert_eq!(
             cues_to_srt(&cues),
             "1\n00:00:01,000 --> 00:00:02,000\nHELLO\n\n"
+        );
+    }
+
+    #[test]
+    fn caption_position_clamps_the_box_per_alignment() {
+        // The cue box implied by WebVTT's position/size/align.
+        fn bounds(position: CaptionPosition) -> (i16, i16) {
+            let width = position.width_pct as i16;
+            match position.align {
+                CaptionAlign::Start => {
+                    let left = position.column_pct as i16;
+                    (left, left + width)
+                }
+                CaptionAlign::Center => {
+                    let left = position.column_pct as i16 - width / 2;
+                    (left, left + width)
+                }
+                CaptionAlign::End => {
+                    let right = position.column_pct as i16;
+                    (right - width, right)
+                }
+            }
+        }
+
+        // Start: the anchor is the left edge, so the width is cut.
+        let start = CaptionPosition::new(50, 90, 20, CaptionAlign::Start);
+        assert_eq!((start.column_pct, start.width_pct), (90, 10));
+        assert_eq!(bounds(start), (90, 100));
+        // Center: the anchor is the centre, so the box slides right at the
+        // left edge and left at the right one, keeping its width.
+        let left = CaptionPosition::new(50, 10, 40, CaptionAlign::Center);
+        assert_eq!((left.column_pct, left.width_pct), (20, 40));
+        assert_eq!(bounds(left), (0, 40));
+        let right = CaptionPosition::new(50, 95, 40, CaptionAlign::Center);
+        assert_eq!((right.column_pct, right.width_pct), (80, 40));
+        assert_eq!(bounds(right), (60, 100));
+        // End: the anchor is the right edge, so the box slides right when it
+        // would start off-screen.
+        let end = CaptionPosition::new(50, 10, 40, CaptionAlign::End);
+        assert_eq!((end.column_pct, end.width_pct), (40, 40));
+        assert_eq!(bounds(end), (0, 40));
+        let full = CaptionPosition::new(50, 0, 100, CaptionAlign::End);
+        assert_eq!((full.column_pct, full.width_pct), (100, 100));
+        assert_eq!(bounds(full), (0, 100));
+        // The line is the top of the box, clamped like everything else.
+        assert_eq!(
+            CaptionPosition::new(250, 0, 0, CaptionAlign::Start).line_pct,
+            100
         );
     }
 
@@ -2187,9 +2270,9 @@ mod tests {
         let cues = extract_captions_from_ts(&stream, enabled());
         assert_eq!(cues.len(), 1, "{cues:?}");
         let position = cues[0].position.expect("a position");
-        assert_eq!(position.line_pct, 100, "row 15 is the bottom");
+        assert_eq!(position.line_pct, 93, "row 15 starts at 93%");
         assert_eq!(position.column_pct, 12, "indent 4 of 32 columns");
-        assert_eq!(position.width_pct, 87);
+        assert_eq!(position.width_pct, 6, "AA is two of 32 columns");
         assert_eq!(position.align, CaptionAlign::Start);
     }
 
